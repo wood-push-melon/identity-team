@@ -25,6 +25,7 @@
     { "action": "websearch.use", "resource": "*", "effect": "deny" },
     { "action": "integration.connect", "resource": "*", "effect": "deny" },
     { "action": "integration.use", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "openrouter", "effect": "allow" },
 
     // 3. Skill allowlist: only the centralized code-review skill
     { "action": "skill.use", "resource": "*", "effect": "deny" },
