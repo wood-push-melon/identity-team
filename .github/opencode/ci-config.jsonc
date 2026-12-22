@@ -1,0 +1,73 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "code-reviewer",
+  "update": "disable",
+  "share": "disabled",
+  "automations": false,
+  "snapshots": false,
+  "formatter": false,
+  "lsp": false,
+  "websearch": false,
+
+  // Only expose the central repository's code-review skill directory.
+  // Mounted read-only at /opt/opencode-central/skills before run in CI.
+  "skills": ["/opt/opencode-central/skills"],
+
+  // Hard security policies (evaluated top-down; cannot be lifted by target repo configs).
+  "policies": [
+    // 1. Provider allowlist: OpenRouter only
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "openrouter", "effect": "allow" },
+
+    // 2. Disable MCP servers, plugins, web search, and external integrations
+    { "action": "mcp.use", "resource": "*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "*", "effect": "deny" },
+    { "action": "websearch.use", "resource": "*", "effect": "deny" },
+    { "action": "integration.connect", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "*", "effect": "deny" },
+
+    // 3. Skill allowlist: only the centralized code-review skill
+    { "action": "skill.use", "resource": "*", "effect": "deny" },
+    { "action": "skill.use", "resource": "code-review", "effect": "allow" },
+
+    // 4. Hard-deny mutating, subagent, interactive, network, and browser tools
+    { "action": "tool.use", "resource": "edit:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "subagent:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "question:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "webfetch:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "websearch:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "browser:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "generate_image:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "execute:*", "effect": "deny" },
+
+    // 5. External directory boundary: deny everywhere except the central skill bundle
+    { "action": "tool.use", "resource": "external_directory:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "external_directory:/opt/opencode-central/skills/*", "effect": "allow" },
+
+    // 6. Secret-file read blocks
+    { "action": "tool.use", "resource": "read:*.env", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env.example", "effect": "allow" },
+
+    // 7. Shell allowlist: read-only git inspection ONLY
+    // Because a shell deny rule exists, OpenCode's shell scanner also rejects
+    // malformed syntax, dynamic eval, and unparseable compound commands automatically.
+    { "action": "tool.use", "resource": "shell:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git diff *", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git diff", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git log *", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git show *", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git status *", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git status", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git rev-parse *", "effect": "allow" },
+    { "action": "tool.use", "resource": "shell:git merge-base *", "effect": "allow" }
+  ],
+
+  // Disable built-in primary/subagent profiles so only /etc/opencode/agents/code-reviewer.md runs
+  "agents": {
+    "build": { "disabled": true },
+    "plan": { "disabled": true },
+    "general": { "disabled": true },
+    "explore": { "disabled": true }
+  }
+}

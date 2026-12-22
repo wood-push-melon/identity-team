@@ -1,0 +1,101 @@
+# Copy this file to `.github/workflows/opencode-review.yaml` in any participating
+# repository (Repo A) to dispatch `/opencode-review` PR comments to the
+# centralized OpenCode v2 review workflow.
+#
+# Required repository/organization secret in Repo A:
+#   DISPATCH_REVIEW_PAT — Fine-grained PAT with `Contents: Read and write` on
+#                         the central repository (`CENTRAL_REPO` below).
+
+name: OpenCode Code Review
+
+on:
+  issue_comment:
+    types: [created]
+
+env:
+  # Update to `canonical/identity-team` when migrating from personal staging.
+  CENTRAL_REPO: "wood-push-melon/identity-team"
+
+jobs:
+  dispatch_review:
+    name: Dispatch Centralized OpenCode Review
+    if: |
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/opencode-review') &&
+      (
+        github.event.comment.author_association == 'MEMBER' ||
+        github.event.comment.author_association == 'OWNER' ||
+        github.event.comment.author_association == 'COLLABORATOR'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Parse Command Arguments & Acknowledge Comment
+        id: parse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+
+          # Acknowledge trigger immediately with 👀 reaction
+          gh api --method POST "repos/${REPO}/issues/comments/${COMMENT_ID}/reactions" \
+            -f content="eyes" >/dev/null || true
+
+          FIRST_LINE="${COMMENT_BODY%%$'\n'*}"
+          FIRST_LINE="${FIRST_LINE//$'\r'/}"
+          REST="${FIRST_LINE#/opencode-review}"
+          REST="${REST#"${REST%%[![:space:]]*}"}"
+
+          MODEL=""
+          if [[ "$REST" =~ (^|[[:space:]])model=([^[:space:]]+) ]]; then
+            CANDIDATE="${BASH_REMATCH[2]}"
+            if [[ "$CANDIDATE" =~ ^openrouter/[a-zA-Z0-9._:/#-]+$ ]]; then
+              MODEL="$CANDIDATE"
+            else
+              echo "::warning::Ignoring disallowed model '${CANDIDATE}' (only openrouter/* allowed); central default will be used."
+            fi
+            # Strip model=... token from focus note
+            REST="$(printf '%s' "$REST" | sed -E 's/(^|[[:space:]])model=[^[:space:]]+[[:space:]]*//')"
+          fi
+
+          FOCUS_NOTE="${REST:0:500}"
+          echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
+          printf '%s' "$FOCUS_NOTE" > "$RUNNER_TEMP/focus_note.txt"
+
+      - name: Dispatch Review Event to Central Repository
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_REVIEW_PAT }}
+          TARGET_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          ACTOR: ${{ github.actor }}
+          MODEL: ${{ steps.parse.outputs.model }}
+        run: |
+          set -euo pipefail
+
+          FOCUS_NOTE="$(cat "$RUNNER_TEMP/focus_note.txt")"
+          jq -n \
+            --arg repo "$TARGET_REPO" \
+            --argjson pr "$PR_NUMBER" \
+            --argjson comment_id "$COMMENT_ID" \
+            --arg actor "$ACTOR" \
+            --arg model "$MODEL" \
+            --arg focus_note "$FOCUS_NOTE" \
+            '{
+              event_type: "opencode-code-review",
+              client_payload: {
+                repo: $repo,
+                pr_number: $pr,
+                comment_id: $comment_id,
+                actor: $actor,
+                model: $model,
+                focus_note: $focus_note
+              }
+            }' | gh api --method POST "repos/${CENTRAL_REPO}/dispatches" --input -

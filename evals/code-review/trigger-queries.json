@@ -1,0 +1,126 @@
+{
+  "skill": "code-review",
+  "split_note": "60% train (12 queries) / 40% validation (8 queries) per https://agentskills.io/skill-creation/optimizing-descriptions",
+  "queries": [
+    {
+      "id": "pos-01",
+      "split": "train",
+      "should_trigger": true,
+      "query": "Review pull request #42 against origin/main and let me know if anything blocks merging."
+    },
+    {
+      "id": "pos-02",
+      "split": "train",
+      "should_trigger": true,
+      "query": "Can you check my uncommitted charm and terraform changes for bugs or missing tests before I push?"
+    },
+    {
+      "id": "pos-03",
+      "split": "train",
+      "should_trigger": true,
+      "query": "Audit the diff on this Go OIDC handler branch for concurrency and security issues."
+    },
+    {
+      "id": "pos-04",
+      "split": "train",
+      "should_trigger": true,
+      "query": "Give this branch a thorough pass — we touched src/charm.py, charmcraft.yaml, and terraform/outputs.tf."
+    },
+    {
+      "id": "pos-05",
+      "split": "train",
+      "should_trigger": true,
+      "query": "Inspect git diff origin/main...HEAD in this Python service and flag any blocking or important defects."
+    },
+    {
+      "id": "pos-06",
+      "split": "train",
+      "should_trigger": true,
+      "query": "Please do a security-focused review of the staged changes in our Terraform Juju module."
+    },
+    {
+      "id": "pos-07",
+      "split": "validation",
+      "should_trigger": true,
+      "query": "Take a look at my diff before I open the PR and tell me if test coverage and error handling look solid."
+    },
+    {
+      "id": "pos-08",
+      "split": "validation",
+      "should_trigger": true,
+      "query": "Review the changes between main and HEAD in this Go repository."
+    },
+    {
+      "id": "pos-09",
+      "split": "validation",
+      "should_trigger": true,
+      "query": "Check whether this charm PR violates Juju secret handling or holistic reconciliation."
+    },
+    {
+      "id": "pos-10",
+      "split": "validation",
+      "should_trigger": true,
+      "query": "Audit this PR diff and format the findings as a PR review comment."
+    },
+    {
+      "id": "neg-01",
+      "split": "train",
+      "should_trigger": false,
+      "query": "Fix the nil pointer dereference in pkg/oidc/client.go and add a table-driven unit test."
+    },
+    {
+      "id": "neg-02",
+      "split": "train",
+      "should_trigger": false,
+      "query": "Implement a new Juju secret rotation action in src/charm.py andcharmcraft.yaml."
+    },
+    {
+      "id": "neg-03",
+      "split": "train",
+      "should_trigger": false,
+      "query": "Check if our working tree diverges from openspec/specs/ and generate an OpenSpec drift report."
+    },
+    {
+      "id": "neg-04",
+      "split": "train",
+      "should_trigger": false,
+      "query": "Write unit tests using ops.testing.Context for the pebble-ready handler."
+    },
+    {
+      "id": "neg-05",
+      "split": "train",
+      "should_trigger": false,
+      "query": "Explain how the holistic reconciliation flow works in src/charm.py."
+    },
+    {
+      "id": "neg-06",
+      "split": "train",
+      "should_trigger": false,
+      "query": "Add a new variable for ingress_channel in terraform/variables.tf and regenerate terraform-docs."
+    },
+    {
+      "id": "neg-07",
+      "split": "validation",
+      "should_trigger": false,
+      "query": "Refactor logger f-strings across src/ to use deferred %s formatting."
+    },
+    {
+      "id": "neg-08",
+      "split": "validation",
+      "should_trigger": false,
+      "query": "Update AGENTS.md to document the new tox integration test command."
+    },
+    {
+      "id": "neg-09",
+      "split": "validation",
+      "should_trigger": false,
+      "query": "Run git bisect to find which commit broke the token refresh test."
+    },
+    {
+      "id": "neg-10",
+      "split": "validation",
+      "should_trigger": false,
+      "query": "Scaffold a new Terraform module for hydra-k8s using the juju provider."
+    }
+  ]
+}

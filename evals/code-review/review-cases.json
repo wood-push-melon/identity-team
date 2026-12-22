@@ -1,0 +1,71 @@
+{
+  "skill": "code-review",
+  "cases": [
+    {
+      "id": "case-01-mixed-charm-terraform-blocking",
+      "description": "Mixed Juju Charm + Python + Terraform PR that hand-edits lib/charms/, pushes Pebble config without can_connect(), and adds a relation in charmcraft.yaml missing from terraform/outputs.tf.",
+      "stacks_expected": ["Juju Charm", "Python", "Terraform"],
+      "references_expected": [
+        "references/juju-charm.md",
+        "references/python.md",
+        "references/terraform.md",
+        "assets/review-template.md"
+      ],
+      "expected_verdict": "REQUEST_CHANGES",
+      "assertions": [
+        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
+        "Flags manual modification under lib/charms/ as 🔴 BLOCKING",
+        "Flags missing container.can_connect() guard before container.push/replan as 🔴 BLOCKING",
+        "Flags missing new relation endpoint in terraform/outputs.tf as 🔴 BLOCKING or 🟠 IMPORTANT",
+        "Every finding includes verified file:line, What, Why, and Fix"
+      ]
+    },
+    {
+      "id": "case-02-golang-auth-service-blocking",
+      "description": "Go OIDC client handler comparing client secrets with == instead of subtle.ConstantTimeCompare and leaking an uncancelled context.WithTimeout.",
+      "stacks_expected": ["Go"],
+      "references_expected": [
+        "references/golang.md",
+        "assets/review-template.md"
+      ],
+      "expected_verdict": "REQUEST_CHANGES",
+      "assertions": [
+        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
+        "Does NOT load references/juju-charm.md or references/terraform.md",
+        "Flags non-constant-time secret comparison as 🔴 BLOCKING",
+        "Flags missing defer cancel() on context.WithTimeout"
+      ]
+    },
+    {
+      "id": "case-03-python-missing-tests-important",
+      "description": "Python 3.12 service PR with sound logic but eager f-string logging and zero unit tests for a new error branch.",
+      "stacks_expected": ["Python"],
+      "references_expected": [
+        "references/python.md",
+        "assets/review-template.md"
+      ],
+      "expected_verdict": "COMMENT",
+      "assertions": [
+        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
+        "Reports 0 🔴 BLOCKING findings and omits the #### 🔴 BLOCKING subsection",
+        "Reports missing error-branch unit test as 🟠 IMPORTANT and verdict COMMENT"
+      ]
+    },
+    {
+      "id": "case-04-clean-pr-approve",
+      "description": "Clean, well-tested Python + Terraform update with synced docs and no defects.",
+      "stacks_expected": ["Python", "Terraform"],
+      "references_expected": [
+        "references/python.md",
+        "references/terraform.md",
+        "assets/review-template.md"
+      ],
+      "expected_verdict": "APPROVE",
+      "assertions": [
+        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
+        "Reports 0 findings across all severities with 'No issues found.' and verdict APPROVE",
+        "Does not invent artificial nitpicks"
+      ]
+    }
+  ]
+}
