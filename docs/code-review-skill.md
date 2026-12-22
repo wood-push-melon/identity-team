@@ -45,6 +45,28 @@ mixed-language projects).
 > only replaces the token step without changing dispatch payloads, the skill, or
 > the OpenCode sandbox.
 
+### Generating the Fine-Grained PATs
+
+Create both tokens at <https://github.com/settings/personal-access-tokens/new>
+(one **Resource owner** per token; org-owned repos require org-admin approval):
+
+1. **`REVIEW_TARGET_PAT`** (store in central repo):
+   - **Repository access:** Only select repositories -> target PR repo(s)
+   - **Permissions:** Contents `Read-only`, Pull requests `Read and write`,
+     Issues `Read and write`
+   - Save: `gh secret set REVIEW_TARGET_PAT --repo <central-owner>/<central-repo>`
+2. **`DISPATCH_REVIEW_PAT`** (store in `Repo A`; only needed for `/opencode-review` comments):
+   - **Repository access:** Only select repositories -> central repo
+   - **Permissions:** Contents `Read and write`
+   - Save: `gh secret set DISPATCH_REVIEW_PAT --repo <target-owner>/<target-repo>`
+
+Save the OpenRouter key in the central repo:
+`gh secret set OPENROUTER_CI_KEY --repo <central-owner>/<central-repo>`
+
+For quick staging against a public org repo without fine-grained org approval,
+a short-lived classic PAT (`public_repo` scope) works as `REVIEW_TARGET_PAT`,
+though a personal fork is safer.
+
 ### Subscribing a Target Repository (`Repo A`)
 
 1. Copy `examples/caller-workflows/opencode-review.yaml` to
