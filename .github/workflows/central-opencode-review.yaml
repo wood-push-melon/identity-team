@@ -351,6 +351,7 @@ jobs:
 
           SHORT_SHA="${HEAD_SHA:0:7}"
           cp "$RUNNER_TEMP/review-artifacts/review.md" "$RUNNER_TEMP/comment-body.md"
+          # shellcheck disable=SC2016 # backticks are literal Markdown, not command substitution
           printf '\n---\n<sub>Reviewed commit `%s` with `%s` · [Trace & Run Logs](%s)</sub>\n' \
             "$SHORT_SHA" "$MODEL" "$RUN_URL" >> "$RUNNER_TEMP/comment-body.md"
 
