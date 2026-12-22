@@ -181,7 +181,7 @@ jobs:
           AUTH_HEADER="Authorization: basic $(printf 'x-access-token:%s' "$REVIEW_TARGET_PAT" | base64 -w0)"
           git -C target \
             -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
-            fetch --no-tags --depth=0 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
 
           rm -rf target/.git/hooks
           git -C target config --local core.hooksPath /dev/null
