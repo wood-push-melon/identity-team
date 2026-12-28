@@ -106,9 +106,14 @@ class _ToolState(_LooseModel):
                 return stripped
         return None
 
-    def args_summary(self) -> str:
+    def args_summary(self, *, tool: str = "") -> str:
         """Return a concise, secret-safe summary of tool arguments."""
-        if val := self.first_input_str("name", "skill", "filePath", "path", "pattern", "command"):
+        lookup_keys = (
+            ("id", "name", "skill")
+            if tool == "skill"
+            else ("name", "skill", "filePath", "path", "pattern", "command")
+        )
+        if val := self.first_input_str(*lookup_keys):
             single_line = val.replace("\n", " ")
             if len(single_line) > _MAX_ARG_SUMMARY_LEN:
                 return f"{single_line[:_MAX_ARG_SUMMARY_LEN]}…"
@@ -145,17 +150,18 @@ class _ToolUsePart(_LooseModel):
         """Convert a parsed `ToolUseEvent` part into a strict `ToolCallRecord`."""
         tool = self.tool or self.name or "unknown"
         state = self.state or _ToolState()
-        target = (
-            state.first_input_str("name", "skill", "filePath", "path")
-            if tool in {"skill", "read"}
-            else None
-        )
+        if tool == "skill":
+            target = state.first_input_str("id", "name", "skill")
+        elif tool == "read":
+            target = state.first_input_str("filePath", "path")
+        else:
+            target = None
 
         return ToolCallRecord(
             tool=tool,
             status=state.status or "unknown",
             duration_ms=state.duration_ms,
-            args_summary=state.args_summary(),
+            args_summary=state.args_summary(tool=tool),
             target=target,
             error=state.error_summary(),
         )

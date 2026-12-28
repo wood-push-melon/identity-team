@@ -285,6 +285,52 @@ class ExtractReviewTraceTests(unittest.TestCase):
             self.assertNotIn("**Target PR**", summary_text)
             self.assertNotIn("**Verdict**", summary_text)
 
+    def test_extracts_skill_target_from_id_key_without_affecting_other_tools(
+        self,
+    ) -> None:
+        events = [
+            {
+                "type": "tool_use",
+                "timestamp": 1000,
+                "sessionID": "ses_skill_id",
+                "part": {
+                    "type": "tool",
+                    "tool": "skill",
+                    "state": {
+                        "status": "completed",
+                        "input": {"id": "code-review"},
+                        "time": {"start": 100, "end": 118},
+                    },
+                },
+            },
+            {
+                "type": "tool_use",
+                "timestamp": 1100,
+                "sessionID": "ses_skill_id",
+                "part": {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"id": "not-a-path"},
+                        "time": {"start": 120, "end": 130},
+                    },
+                },
+            },
+        ]
+        ndjson = "\n".join(json.dumps(e) for e in events) + "\n"
+        summary = extract_mod.parse_ndjson_trace(ndjson)
+        self.assertEqual(len(summary.tool_calls), 2)
+
+        skill_call, read_call = summary.tool_calls
+        self.assertEqual(skill_call.tool, "skill")
+        self.assertEqual(skill_call.target, "code-review")
+        self.assertEqual(skill_call.args_summary, "code-review")
+
+        self.assertEqual(read_call.tool, "read")
+        self.assertIsNone(read_call.target)
+        self.assertEqual(read_call.args_summary, "keys=id")
+
     def test_cli_rejects_removed_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
