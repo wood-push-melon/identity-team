@@ -8,7 +8,7 @@ mixed-language projects).
 ## Repository Layout
 
 - `.agents/skills/code-review/` — Portable [agentskills.io](https://agentskills.io)
-  skill package (`SKILL.md`, `references/*.md`, `assets/review-template.md`).
+  skill package (`SKILL.md`, `references/*.md`, `assets/review-schema.json`).
   Contains zero CI or tracing coupling.
 - `.github/opencode/ci-config.jsonc` — Managed Linux system config installed to
   `/etc/opencode/opencode.jsonc` in CI (highest policy precedence).
@@ -23,17 +23,23 @@ mixed-language projects).
   install as `.github/workflows/opencode-review.yaml` in participating target
   repositories.
 - `scripts/review_models.py` — Shared Pydantic v2 models (`TokenUsage`,
-  `ToolCallRecord`, `RunMeta`, `RunContext`, plus normalized evaluation models
-  `EvalCorrelation`, `ReviewFinding`, `FindingEvidence`, `FindingVerdict`,
-  `SummaryMetrics`, and `ReviewArtifact`) defining the extraction-to-evaluation
-  contract.
+  `ToolCallRecord`, `RunMeta`, `RunContext`, structured output models
+  `FindingFix`, `ReviewFindingItem`, `ReviewOutput`, plus normalized evaluation
+  models `EvalCorrelation`, `ReviewFinding`, `FindingEvidence`,
+  `FindingVerdict`, `SummaryMetrics`, and `ReviewArtifact`) defining the
+  extraction, rendering, and evaluation contract.
 - `scripts/extract-review-trace.py` — PEP 723 (`uv run`, `pydantic>=2`) trace
-  extractor that writes raw assistant Markdown (`review.md`) and pure trace
-  facts (`run-meta.json`, schema v2) from OpenCode v2 NDJSON traces.
+  extractor that strips any outer Markdown JSON fence into `review.json` and
+  writes pure trace facts (`run-meta.json`) from OpenCode v2 NDJSON traces.
+- `scripts/render-review-comment.py` — Standalone harness-agnostic PEP 723
+  (`uv run`, `pydantic>=2`, `jinja2>=3.1`) renderer that validates `review.json`
+  against `ReviewOutput`, deterministically computes `verdict` and per-severity
+  counts, and renders `review.md` via
+  `scripts/templates/review-comment.md.j2`.
 - `scripts/evaluate-review.py` — PEP 723 (`uv run`) two-dataset Pydantic Evals
-  post-trace evaluator (`markdown-it-py` syntax-tree finding extractor,
-  deterministic `RunDataset` trajectory/reference checks, and short-circuited
-  cross-family adversarial `CommentDataset` judge).
+  post-trace evaluator (direct `review.json` ingestion with zero Markdown
+  parsing, deterministic `RunDataset` trajectory/reference checks, and
+  short-circuited cross-family adversarial `CommentDataset` judge).
 - `evals/code-review/` — Trigger-optimization query set (`trigger-queries.json`)
   and seeded multi-stack evaluation rubric (`review-cases.json`).
 
@@ -173,8 +179,12 @@ Every centralized CI run uploads a 90-day artifact named
   `opencode run --format json`.
 - `session.json` — Redacted session transcript from
   `opencode session export --sanitize`.
-- `review.md` — Raw extracted assistant Markdown (unmodified; PR comment marker
-  framing is applied by the workflow's comment-posting step).
+- `review.json` — Structured semantic-only review JSON emitted by the agent
+  (conforming to `.agents/skills/code-review/assets/review-schema.json`, with
+  any single outer ```` ```json ```` fence stripped by trace extraction).
+- `review.md` — Deterministically rendered GitHub PR comment Markdown produced
+  by `scripts/render-review-comment.py` from `review.json` (starting with
+  `<!-- OPENCODE_CODE_REVIEW -->` on line 1).
 - `eval-report.json` — Versioned (`schema_version: "2.0"`) Pydantic Evals report
   containing pull-request/commit/session `correlation` metadata, run-level
   `summary_metrics` (`verified_actionable_rate`, `false_positive_rate`,
@@ -193,13 +203,13 @@ Every centralized CI run uploads a 90-day artifact named
 (`continue-on-error: true`) immediately after trace extraction:
 
 1. **`RunDataset` (`1 Case` per run, 100% deterministic, `$0` LLM cost)**:
-   Evaluates `skill_loaded`, `template_read`, stack reference selection
-   (`expected_refs_loaded`, `no_irrelevant_refs`, and `progressive_disclosure_f1`),
-   Markdown template/count/verdict alignment (`single_review_marker`,
-   `no_leaked_preamble`, `template_parseable`, `verdict_matches_severity`,
-   `counts_match_findings`), and trace health (`clean_exit`,
-   `no_tool_error_loops`, plus step/token/cost telemetry).
-2. **`CommentDataset` (`N Cases`, 1 per syntax-tree-extracted finding; skipped when `N = 0`)**:
+   Evaluates `skill_loaded`, `schema_read` (`assets/review-schema.json`), stack
+   reference selection (`expected_refs_loaded`, `no_irrelevant_refs`, and
+   `progressive_disclosure_f1`), and trace health (`clean_exit`,
+   `no_tool_error_loops`, plus step/token/cost telemetry). Falls back to `0`
+   findings (`verdict = "UNKNOWN"`) if `review.json` is missing, empty, or
+   invalid so trace telemetry is still captured.
+2. **`CommentDataset` (`N Cases`, 1 per structured finding from `review.json`; skipped when `N = 0`)**:
    Verifies `target_exists` (`--repo-dir` file existence, path-traversal safety,
    and line bounds) first—short-circuiting immediately at `$0` LLM cost on
    failure—then runs a single structured cross-family judge call (`pydantic-ai`
@@ -216,6 +226,12 @@ falling back to `EVAL_FALLBACK_JUDGE_MODEL` = `openrouter:google/gemini-2.5-pro`
 when the review itself used an `anthropic` model):
 
 ```bash
+# Render human-readable PR comment Markdown from review.json
+uv run scripts/render-review-comment.py \
+  --review-json ./opencode-review-artifacts/review.json \
+  --output ./opencode-review-artifacts/review.md
+
+# Evaluate trace facts + structured findings
 export OPENROUTER_API_KEY="sk-or-..."  # required
 export EVAL_JUDGE_MODEL="openrouter:anthropic/claude-sonnet-4.6"  # optional default
 export EVAL_FALLBACK_JUDGE_MODEL="openrouter:google/gemini-2.5-pro"  # optional fallback

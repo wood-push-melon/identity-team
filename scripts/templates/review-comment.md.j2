@@ -1,0 +1,48 @@
+<!-- OPENCODE_CODE_REVIEW -->
+## 🤖 Automated Code Review
+
+**Verdict:** `{{ verdict }}`{% if stacks %} · **Stacks:** `{{ stacks | join(', ') }}`{% endif %}
+
+
+### Summary
+
+{{ summary }}
+
+### Findings Summary
+
+| Severity | Count |
+| --- | --- |
+| 🔴 BLOCKING | `{{ counts.BLOCKING }}` |
+| 🟠 IMPORTANT | `{{ counts.IMPORTANT }}` |
+| 🟡 SUGGESTION | `{{ counts.SUGGESTION }}` |
+
+### Findings
+{% if not has_findings %}
+
+No issues found.
+{% else %}
+{% for group in severity_groups %}
+
+#### {{ group.label }}
+
+{% for finding in group.findings %}
+{{ loop.index }}. **`{{ finding.citation }}` — {{ finding.title }}**
+   - **What:** {{ finding.what | indent(5) }}
+   - **Why:** {{ finding.why | indent(5) }}
+{% set snippet = (finding.fix.code_snippet or '').rstrip('\r\n') %}
+{% if snippet.strip() %}
+{% set fence = snippet | markdown_fence %}
+   - **Fix:** {{ finding.fix.instruction | indent(5) }}
+
+     {{ fence }}{{ finding.fix.code_language or '' }}
+{{ snippet | indent(5, true) }}
+     {{ fence }}
+{% else %}
+   - **Fix:** {{ finding.fix.instruction | indent(5) }}
+{% endif %}
+{% if not loop.last %}
+
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% endif %}

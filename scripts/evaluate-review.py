@@ -3,7 +3,6 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "markdown-it-py>=3.0.0,<5",
 #   "pydantic-evals>=2.84.0,<3",
 #   # pydantic-evals depends on bare pydantic-ai-slim without provider SDKs;
 #   # the [openrouter] extra adds only the openai client required by openrouter: models.
@@ -20,15 +19,12 @@ import logging
 import os
 import re
 import sys
-import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from markdown_it import MarkdownIt
-from markdown_it.token import Token
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai import Agent, ModelSettings
 from pydantic_evals import Case, Dataset, increment_eval_metric, set_eval_attribute
@@ -46,10 +42,13 @@ from review_models import (
     FindingVerdict,
     ReviewArtifact,
     ReviewFinding,
+    ReviewOutput,
     RunContext,
     RunMeta,
     SummaryMetrics,
     ToolCallRecord,
+    compute_summary_counts,
+    compute_verdict,
 )
 
 REPORT_SCHEMA_VERSION = "2.0"
@@ -60,10 +59,8 @@ COMMENT_DATASET_NAME = "code-review-finding-eval"
 EXPERIMENT_NAME = "code-review-post-eval"
 
 REVIEW_SKILL_NAME = "code-review"
-REVIEW_MARKER = "<!-- OPENCODE_CODE_REVIEW -->"
-REVIEW_HEADING = "## 🤖 Automated Code Review"
-TEMPLATE_SUFFIX = "assets/review-template.md"
-_REFERENCE_MARKERS = ("references/", TEMPLATE_SUFFIX)
+SCHEMA_SUFFIX = "assets/review-schema.json"
+_REFERENCE_MARKERS = ("references/", SCHEMA_SUFFIX)
 
 MAX_FILE_DIFF_CHARS = 12_000
 FILE_WINDOW_RADIUS = 30
@@ -78,46 +75,11 @@ Follow this strict sequence:
 3. Survival (`survives_disproof`): Set True ONLY if your `disproof_attempt` failed to invalidate the finding against the provided file window and diff hunk. Set False if the code or diff disproves the reviewer's claim.
 """
 
-_MD_PARSER = MarkdownIt("commonmark")
-
-_SEVERITY_HEADING_MAP: dict[str, FindingSeverity] = {
-    "🔴 BLOCKING": FindingSeverity.BLOCKING,
-    "🟠 IMPORTANT": FindingSeverity.IMPORTANT,
-    "🟡 SUGGESTION": FindingSeverity.SUGGESTION,
-}
-_FINDING_HEADER_RE = re.compile(
-    r"^`?(?P<path>[^`:\s]+):(?P<start>\d+)(?:-(?P<end>\d+))?`?"
-    r"(?:\s*(?:—|–|-|:)\s*(?P<title>.*))?$"
-)
-_BULLET_MARKER_RE = re.compile(r"^\s*[-*+]\s+")
-_FIELD_PREFIX_RE = re.compile(
-    r"^(?:\*\*(?P<bold_key>what|why|fix):?\*\*|(?P<plain_key>what|why|fix):)\s*:?\s*(?P<body>.*)",
-    re.IGNORECASE | re.DOTALL,
-)
 _DIFF_GIT_SPLIT_RE = re.compile(r"(?m)^(?=diff --git )")
 _DIFF_TARGET_RE = re.compile(r"(?m)^\+\+\+\s+(?:b/)?(?P<path>[^\t\n]+)$")
 _DIFF_GIT_HEADER_RE = re.compile(r"^diff --git a/\S+\s+b/(?P<path>\S+)")
 
 _REFERENCE_FILE_RE = re.compile(r"references/[^/\s]+\.md$")
-_HEADING_RE = re.compile(rf"^{re.escape(REVIEW_HEADING)}\s*$", re.MULTILINE)
-_VERDICT_RE = re.compile(
-    r"\*\*Verdict:\*\*\s*`?(APPROVE|COMMENT|REQUEST_CHANGES)`?",
-    re.IGNORECASE,
-)
-_SUMMARY_RE = re.compile(r"^### Summary\s*$", re.MULTILINE)
-_FINDINGS_SUMMARY_RE = re.compile(r"^### Findings Summary\s*$", re.MULTILINE)
-_FINDINGS_RE = re.compile(r"^### Findings\s*$", re.MULTILINE)
-_DETAILS_TAG_RE = re.compile(r"<details>\s*<summary>Review Scope & Checklist</summary>")
-
-_SEVERITY_LABELS: dict[str, str] = {
-    "blocking": "🔴 BLOCKING",
-    "important": "🟠 IMPORTANT",
-    "suggestion": "🟡 SUGGESTION",
-}
-_SEVERITY_TABLE_PATTERNS: dict[str, re.Pattern[str]] = {
-    key: re.compile(rf"\|\s*{re.escape(label)}\s*\|\s*`?(\d+)`?\s*\|")
-    for key, label in _SEVERITY_LABELS.items()
-}
 
 _JUJU_PREFIXES = ("src/", "templates/", "tests/", "lib/charms/")
 _PYTHON_BASENAMES = frozenset({"pyproject.toml", "tox.ini"})
@@ -156,7 +118,7 @@ class RunEvalInput(BaseModel):
 
 
 class RunEvalMetadata(BaseModel):
-    """Execution facts and syntax-tree parse results for `RunDataset` evaluators."""
+    """Execution facts and normalized findings metadata for `RunDataset` evaluators."""
 
     run_meta: RunMeta
     run_context: RunContext = Field(default_factory=RunContext)
@@ -166,10 +128,6 @@ class RunEvalMetadata(BaseModel):
     verdict: str = "UNKNOWN"
     summary_counts: dict[FindingSeverity, int] = Field(default_factory=dict)
     findings: list[ReviewFinding] = Field(default_factory=list)
-    empty_severity_headings: list[FindingSeverity] = Field(default_factory=list)
-    has_no_issues_statement: bool = False
-    template_parseable: bool = True
-    template_parse_error: str | None = None
 
 
 class FindingEvalInput(BaseModel):
@@ -209,9 +167,9 @@ def main(
         logger.error("%s", err)
         return 1
 
-    # Stage 1: Load and validate trace facts and optional CI provenance.
+    # Stage 1: Load and validate trace facts, optional CI provenance, and optional review.json.
     try:
-        run_meta, run_context, review_md = _load_artifacts(args.artifact_dir)
+        run_meta, run_context, review_output = _load_artifacts(args.artifact_dir)
     except (FileNotFoundError, OSError, json.JSONDecodeError, ValidationError) as err:
         logger.error("Failed to load review artifacts from %s: %s", args.artifact_dir, err)
         return 1
@@ -228,11 +186,11 @@ def main(
     changed_files = _load_changed_files(args.changed_files)
     pr_diff = _load_pr_diff(args.diff_file)
 
-    # Stage 2: Normalize raw artifacts into harness-agnostic ReviewArtifact + findings.
-    artifact, parsed = normalize_review_artifact(
+    # Stage 2: Normalize structured inputs into harness-agnostic ReviewArtifact + findings.
+    artifact = normalize_review_artifact(
         run_meta=run_meta,
         run_context=run_context,
-        review_md=review_md,
+        review_output=review_output,
         repo_dir=args.repo_dir,
         pr_diff=pr_diff,
         changed_files=changed_files,
@@ -241,7 +199,6 @@ def main(
     # Stage 3: Execute RunDataset (deterministic) and CommentDataset (when findings > 0).
     run_report, comment_report = evaluate_review_artifact(
         artifact=artifact,
-        parsed=parsed,
         judge_model=judge_override if judge_override is not None else judge_model,
         judge_model_label=judge_model,
     )
@@ -293,7 +250,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--artifact-dir",
         type=Path,
         required=True,
-        help="Directory containing review.md, run-meta.json, and optional run-context.json",
+        help="Directory containing run-meta.json, optional review.json, and optional run-context.json",
     )
     parser.add_argument(
         "--repo-dir",
@@ -346,17 +303,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # --- Stage 1: Load & Validate Review Artifacts ---
 
 
-def _load_artifacts(artifact_dir: Path) -> tuple[RunMeta, RunContext, str]:
-    """Load and validate `run-meta.json`, optional `run-context.json`, and raw `review.md`."""
+def _load_artifacts(artifact_dir: Path) -> tuple[RunMeta, RunContext, ReviewOutput | None]:
+    """Load `run-meta.json`, optional `run-context.json`, and optional `review.json`."""
     meta_path = artifact_dir / "run-meta.json"
     context_path = artifact_dir / "run-context.json"
-    review_path = artifact_dir / "review.md"
+    review_path = artifact_dir / "review.json"
 
     if not meta_path.is_file():
         raise FileNotFoundError(f"Missing required file: {meta_path}")
-
-    if not review_path.is_file():
-        raise FileNotFoundError(f"Missing required file: {review_path}")
 
     run_meta = RunMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
     run_context = (
@@ -364,9 +318,25 @@ def _load_artifacts(artifact_dir: Path) -> tuple[RunMeta, RunContext, str]:
         if context_path.is_file()
         else RunContext()
     )
-    review_md = review_path.read_text(encoding="utf-8")
 
-    return run_meta, run_context, review_md
+    review_output: ReviewOutput | None = None
+    if not review_path.is_file():
+        logger.warning("Missing %s; falling back to RunDataset with 0 findings.", review_path)
+    else:
+        raw_review = review_path.read_text(encoding="utf-8")
+        if not raw_review.strip():
+            logger.warning("Empty %s; falling back to RunDataset with 0 findings.", review_path)
+        else:
+            try:
+                review_output = ReviewOutput.model_validate_json(raw_review)
+            except ValidationError as err:
+                logger.warning(
+                    "Invalid %s; falling back to RunDataset with 0 findings: %s",
+                    review_path,
+                    err,
+                )
+
+    return run_meta, run_context, review_output
 
 
 def derive_skill_loaded(run_meta: RunMeta) -> bool:
@@ -405,420 +375,6 @@ def derive_denied_tool_calls(run_meta: RunMeta) -> list[str]:
         denied.append(f"{call.tool}: {detail}")
 
     return denied
-
-
-def parse_review_verdict_and_counts(review_md: str) -> tuple[str, dict[str, int]]:
-    """Parse verdict and finding totals from the review section of `review_md`."""
-    heading_match = _HEADING_RE.search(review_md)
-    body = review_md[heading_match.start() :] if heading_match else review_md
-
-    verdict_match = _VERDICT_RE.search(body)
-    verdict = verdict_match.group(1).upper() if verdict_match else "UNKNOWN"
-    counts = _parse_table_counts(body)
-
-    return verdict, counts
-
-
-@dataclass(slots=True)
-class ParsedReview:
-    """Result of syntax-tree structural validation and finding extraction on `review.md`."""
-
-    verdict: str
-    summary_counts: dict[FindingSeverity, int]
-    findings: list[ReviewFinding] = field(default_factory=list)
-    empty_severity_headings: set[FindingSeverity] = field(default_factory=set)
-    has_no_issues_statement: bool = False
-    template_parseable: bool = True
-    parse_error: str | None = None
-
-
-def parse_review_markdown(review_md: str) -> ParsedReview:
-    """Parse `review.md` via `markdown-it-py` tokens into structured `ReviewFinding` items."""
-    heading_match = _HEADING_RE.search(review_md)
-    body = review_md[heading_match.start() :] if heading_match else review_md
-    verdict, raw_counts = parse_review_verdict_and_counts(body)
-    summary_counts = {
-        FindingSeverity.BLOCKING: raw_counts["blocking"],
-        FindingSeverity.IMPORTANT: raw_counts["important"],
-        FindingSeverity.SUGGESTION: raw_counts["suggestion"],
-    }
-
-    missing_sections = _find_missing_sections(body)
-    if missing_sections:
-        return ParsedReview(
-            verdict=verdict,
-            summary_counts=summary_counts,
-            template_parseable=False,
-            parse_error=f"Missing required template sections: {missing_sections}.",
-        )
-
-    lines = body.splitlines()
-    tokens = _MD_PARSER.parse(body)
-    section_tokens = _slice_findings_section_tokens(tokens)
-    if section_tokens is None:
-        return ParsedReview(
-            verdict=verdict,
-            summary_counts=summary_counts,
-            template_parseable=False,
-            parse_error="Could not locate `### Findings` token block.",
-        )
-
-    return _extract_findings_from_tokens(
-        section_tokens=section_tokens,
-        source_lines=lines,
-        verdict=verdict,
-        summary_counts=summary_counts,
-    )
-
-
-def _slice_findings_section_tokens(tokens: Sequence[Token]) -> list[Token] | None:
-    """Return tokens strictly inside `### Findings` up to `<details>`, `---`, or next h2/h3."""
-    start_idx: int | None = None
-    idx = 0
-    total = len(tokens)
-
-    while idx < total:
-        tok = tokens[idx]
-        if (
-            tok.type == "heading_open"
-            and tok.tag == "h3"
-            and idx + 1 < total
-            and tokens[idx + 1].type == "inline"
-            and tokens[idx + 1].content.strip() == "Findings"
-        ):
-            # Advance past heading_open, inline, heading_close.
-            start_idx = idx + 3
-            break
-        idx += 1
-
-    if start_idx is None:
-        return None
-
-    sliced: list[Token] = []
-    for tok in tokens[start_idx:]:
-        if tok.level == 0:
-            if tok.type == "heading_open" and tok.tag in {"h1", "h2", "h3"}:
-                break
-            if tok.type == "hr":
-                break
-            if tok.type == "html_block" and "<details" in tok.content.lower():
-                break
-        sliced.append(tok)
-
-    return sliced
-
-
-def _extract_findings_from_tokens(
-    *,
-    section_tokens: Sequence[Token],
-    source_lines: Sequence[str],
-    verdict: str,
-    summary_counts: dict[FindingSeverity, int],
-) -> ParsedReview:
-    """Walk `### Findings` tokens to extract `ReviewFinding` items without regex splitting."""
-    findings: list[ReviewFinding] = []
-    counts_by_severity: dict[FindingSeverity, int] = {sev: 0 for sev in FindingSeverity}
-    seen_headings: list[FindingSeverity] = []
-    active_severity: FindingSeverity | None = None
-    has_no_issues = False
-
-    idx = 0
-    total = len(section_tokens)
-    while idx < total:
-        tok = section_tokens[idx]
-
-        if tok.level == 0 and tok.type == "heading_open":
-            if tok.tag != "h4" or idx + 1 >= total:
-                return ParsedReview(
-                    verdict=verdict,
-                    summary_counts=summary_counts,
-                    template_parseable=False,
-                    parse_error=f"Unexpected heading tag `{tok.tag}` inside `### Findings`.",
-                )
-            heading_text = " ".join(section_tokens[idx + 1].content.split())
-            severity = _SEVERITY_HEADING_MAP.get(heading_text)
-            if severity is None:
-                return ParsedReview(
-                    verdict=verdict,
-                    summary_counts=summary_counts,
-                    template_parseable=False,
-                    parse_error=(
-                        f"Unrecognized severity heading `{heading_text}` inside `### Findings`."
-                    ),
-                )
-            active_severity = severity
-            seen_headings.append(severity)
-            idx += 3
-            continue
-
-        if tok.level == 0 and tok.type == "paragraph_open" and idx + 1 < total:
-            para_text = section_tokens[idx + 1].content.strip()
-            if "no issues found." in para_text.lower():
-                has_no_issues = True
-                idx += 3
-                continue
-            return ParsedReview(
-                verdict=verdict,
-                summary_counts=summary_counts,
-                template_parseable=False,
-                parse_error=f"Unexpected prose paragraph inside `### Findings`: {para_text[:80]!r}.",
-            )
-
-        if tok.level == 0 and tok.type == "ordered_list_open":
-            if active_severity is None:
-                return ParsedReview(
-                    verdict=verdict,
-                    summary_counts=summary_counts,
-                    template_parseable=False,
-                    parse_error="Found ordered list items before any severity heading in `### Findings`.",
-                )
-            close_idx = _find_matching_close(section_tokens, idx, "ordered_list_close", 0)
-            list_slice = section_tokens[idx + 1 : close_idx]
-            next_idx = close_idx + 1
-
-            extracted = _parse_ordered_list_items(
-                list_tokens=list_slice,
-                source_lines=source_lines,
-                severity=active_severity,
-                start_ordinal=counts_by_severity[active_severity] + 1,
-            )
-
-            # Absorb a 2-space-indented sibling bullet_list immediately following the last <ol> item.
-            if (
-                extracted
-                and not (extracted[-1].what or extracted[-1].why or extracted[-1].fix)
-                and next_idx < total
-                and section_tokens[next_idx].level == 0
-                and section_tokens[next_idx].type == "bullet_list_open"
-            ):
-                ul_close = _find_matching_close(
-                    section_tokens, next_idx, "bullet_list_close", 0
-                )
-                ul_fields = _extract_bullet_fields(
-                    section_tokens[next_idx + 1 : ul_close],
-                    source_lines,
-                    item_level=1,
-                )
-                raw_md = extracted[-1].raw_markdown
-                ul_map = section_tokens[next_idx].map
-                if ul_map is not None:
-                    ul_raw = "\n".join(source_lines[ul_map[0] : ul_map[1]]).rstrip()
-                    raw_md = f"{raw_md}\n{ul_raw}" if raw_md else ul_raw
-                extracted[-1] = extracted[-1].model_copy(
-                    update={**ul_fields, "raw_markdown": raw_md}
-                )
-                next_idx = ul_close + 1
-
-            findings.extend(extracted)
-            counts_by_severity[active_severity] += len(extracted)
-            idx = next_idx
-            continue
-
-        if tok.level == 0 and tok.type == "html_block" and tok.content.lstrip().startswith("<!--"):
-            idx += 1
-            continue
-
-        if tok.level == 0:
-            return ParsedReview(
-                verdict=verdict,
-                summary_counts=summary_counts,
-                template_parseable=False,
-                parse_error=f"Unexpected `{tok.type}` block inside `### Findings`.",
-            )
-
-        idx += 1
-
-    if not findings and not has_no_issues:
-        return ParsedReview(
-            verdict=verdict,
-            summary_counts=summary_counts,
-            template_parseable=False,
-            parse_error="`### Findings` contains neither findings nor `No issues found.`.",
-        )
-
-    if findings and has_no_issues:
-        return ParsedReview(
-            verdict=verdict,
-            summary_counts=summary_counts,
-            template_parseable=False,
-            parse_error="`### Findings` mixes `No issues found.` with itemized findings.",
-        )
-
-    empty_headings = {
-        sev for sev in seen_headings if counts_by_severity[sev] == 0
-    }
-    return ParsedReview(
-        verdict=verdict,
-        summary_counts=summary_counts,
-        findings=findings,
-        empty_severity_headings=empty_headings,
-        has_no_issues_statement=has_no_issues,
-        template_parseable=True,
-    )
-
-
-def _find_matching_close(
-    tokens: Sequence[Token],
-    open_idx: int,
-    close_type: str,
-    level: int,
-) -> int:
-    """Return index of the matching close token at `level`."""
-    for idx in range(open_idx + 1, len(tokens)):
-        if tokens[idx].type == close_type and tokens[idx].level == level:
-            return idx
-    return len(tokens) - 1
-
-
-def _parse_ordered_list_items(
-    *,
-    list_tokens: Sequence[Token],
-    source_lines: Sequence[str],
-    severity: FindingSeverity,
-    start_ordinal: int,
-) -> list[ReviewFinding]:
-    """Extract top-level `<ol>` items (`level == 1`) into `ReviewFinding` instances."""
-    items: list[ReviewFinding] = []
-    ordinal = start_ordinal
-    idx = 0
-    total = len(list_tokens)
-
-    while idx < total:
-        tok = list_tokens[idx]
-        if tok.type == "list_item_open" and tok.level == 1:
-            close_idx = _find_matching_close(list_tokens, idx, "list_item_close", 1)
-            item_slice = list_tokens[idx + 1 : close_idx]
-            raw_md = (
-                "\n".join(source_lines[tok.map[0] : tok.map[1]]).rstrip()
-                if tok.map is not None
-                else ""
-            )
-            items.append(
-                _build_finding_from_item_tokens(
-                    item_tokens=item_slice,
-                    source_lines=source_lines,
-                    severity=severity,
-                    ordinal=ordinal,
-                    raw_markdown=raw_md,
-                )
-            )
-            ordinal += 1
-            idx = close_idx + 1
-            continue
-        idx += 1
-
-    return items
-
-
-def _build_finding_from_item_tokens(
-    *,
-    item_tokens: Sequence[Token],
-    source_lines: Sequence[str],
-    severity: FindingSeverity,
-    ordinal: int,
-    raw_markdown: str,
-) -> ReviewFinding:
-    """Construct a `ReviewFinding` from the token slice of a single ordered list item."""
-    header_inline = next(
-        (tok.content for tok in item_tokens if tok.type == "inline"),
-        "",
-    )
-    inline_lines = header_inline.splitlines()
-    header_line = inline_lines[0].strip() if inline_lines else ""
-    file_path, line_start, line_end, title = _parse_finding_header(header_line)
-
-    fields: dict[str, str] = {"what": "", "why": "", "fix": ""}
-    # Handle soft-broken `- **What:**` lines inside the opening paragraph if unindented.
-    for extra_line in inline_lines[1:]:
-        cleaned = _BULLET_MARKER_RE.sub("", extra_line.strip(), count=1)
-        if match := _FIELD_PREFIX_RE.match(cleaned):
-            key = (match.group("bold_key") or match.group("plain_key")).lower()
-            fields[key] = match.group("body").strip()
-
-    for idx, tok in enumerate(item_tokens):
-        if tok.type == "bullet_list_open" and tok.level == 2:
-            close_idx = _find_matching_close(item_tokens, idx, "bullet_list_close", 2)
-            nested_fields = _extract_bullet_fields(
-                item_tokens[idx + 1 : close_idx],
-                source_lines,
-                item_level=3,
-            )
-            for key, val in nested_fields.items():
-                if val:
-                    fields[key] = val
-            break
-
-    finding_id = (
-        f"{severity.lower()}-{ordinal}:{file_path or 'unanchored'}:{line_start or 0}"
-    )
-    return ReviewFinding(
-        finding_id=finding_id,
-        severity=severity,
-        file_path=file_path,
-        line_start=line_start,
-        line_end=line_end,
-        title=title,
-        what=fields["what"],
-        why=fields["why"],
-        fix=fields["fix"],
-        raw_markdown=raw_markdown,
-    )
-
-
-def _parse_finding_header(
-    header_line: str,
-) -> tuple[str | None, int | None, int | None, str]:
-    """Parse `**`path:start[-end]` — Title**` into `(path, start, end, title)`."""
-    cleaned = header_line.strip()
-    if cleaned.startswith("**") and cleaned.endswith("**") and len(cleaned) >= 4:
-        cleaned = cleaned[2:-2].strip()
-
-    match = _FINDING_HEADER_RE.match(cleaned)
-    if not match:
-        return None, None, None, cleaned
-
-    raw_path = match.group("path").strip()
-    start = int(match.group("start"))
-    end = int(match.group("end")) if match.group("end") else start
-    title = (match.group("title") or "").strip()
-
-    if start < 1 or end < start:
-        return raw_path, None, None, title
-
-    return raw_path, start, end, title
-
-
-def _extract_bullet_fields(
-    bullet_tokens: Sequence[Token],
-    source_lines: Sequence[str],
-    *,
-    item_level: int,
-) -> dict[str, str]:
-    """Extract `what`, `why`, and `fix` bodies (including nested code fences) from bullet items."""
-    extracted: dict[str, str] = {}
-    idx = 0
-    total = len(bullet_tokens)
-
-    while idx < total:
-        tok = bullet_tokens[idx]
-        if tok.type == "list_item_open" and tok.level == item_level:
-            close_idx = _find_matching_close(
-                bullet_tokens, idx, "list_item_close", item_level
-            )
-            if tok.map is not None:
-                block_lines = list(source_lines[tok.map[0] : tok.map[1]])
-                if block_lines:
-                    first = _BULLET_MARKER_RE.sub("", block_lines[0], count=1)
-                    rest = textwrap.dedent("\n".join(block_lines[1:])) if len(block_lines) > 1 else ""
-                    combined = f"{first}\n{rest}".strip() if rest else first.strip()
-                    if match := _FIELD_PREFIX_RE.match(combined):
-                        key = (match.group("bold_key") or match.group("plain_key")).lower()
-                        extracted[key] = match.group("body").strip()
-            idx = close_idx + 1
-            continue
-        idx += 1
-
-    return extracted
 
 
 def index_unified_diff(pr_diff: str) -> dict[str, str]:
@@ -940,12 +496,12 @@ def normalize_review_artifact(
     *,
     run_meta: RunMeta,
     run_context: RunContext,
-    review_md: str,
+    review_output: ReviewOutput | None,
     repo_dir: Path | None,
     pr_diff: str,
     changed_files: Sequence[str],
-) -> tuple[ReviewArtifact, ParsedReview]:
-    """Construct the harness-agnostic `ReviewArtifact` and `ParsedReview` from raw inputs."""
+) -> ReviewArtifact:
+    """Construct the harness-agnostic `ReviewArtifact` directly from structured inputs."""
     target_repo = run_context.target_repo or "unknown/repo"
     case_id = (
         f"{target_repo}#{run_context.pr_number}"
@@ -961,7 +517,15 @@ def normalize_review_artifact(
         session_id=run_meta.session_id,
     )
 
-    parsed = parse_review_markdown(review_md)
+    if review_output is None:
+        findings: list[ReviewFinding] = []
+        summary_counts = compute_summary_counts(findings)
+        verdict = "UNKNOWN"
+    else:
+        findings = review_output.to_review_findings()
+        summary_counts = review_output.summary_counts()
+        verdict = compute_verdict(summary_counts)
+
     diff_by_file = index_unified_diff(pr_diff)
     line_cache: dict[Path, list[str]] = {}
     evidence_map = {
@@ -971,25 +535,21 @@ def normalize_review_artifact(
             diff_by_file=diff_by_file,
             file_line_cache=line_cache,
         )
-        for finding in parsed.findings
+        for finding in findings
     }
     has_charmcraft = bool(repo_dir and (repo_dir / "charmcraft.yaml").is_file())
 
-    artifact = ReviewArtifact(
+    return ReviewArtifact(
         correlation=correlation,
         run_meta=run_meta,
         run_context=run_context,
-        review_markdown=review_md,
-        verdict=parsed.verdict,
-        summary_counts=parsed.summary_counts,
+        verdict=verdict,
+        summary_counts=summary_counts,
         changed_files=list(changed_files),
         has_charmcraft_yaml=has_charmcraft,
-        template_parseable=parsed.template_parseable,
-        template_parse_error=parsed.parse_error,
-        findings=parsed.findings,
+        findings=findings,
         evidence=evidence_map,
     )
-    return artifact, parsed
 
 
 def _load_changed_files(path: Path | None) -> list[str]:
@@ -1119,20 +679,20 @@ def resolve_judge_model(
 
 @dataclass
 class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
-    """Verify `code-review` skill activation, template read, and stack reference selection."""
+    """Verify `code-review` skill activation, schema read, and stack reference selection."""
 
     def get_evaluator_version(self) -> str:
         """Return version identifier for deterministic skill/reference checks."""
-        return "v1"
+        return "v2"
 
     def evaluate(
         self,
         ctx: EvaluatorContext[RunEvalInput, str, RunEvalMetadata],
     ) -> EvaluatorOutput:
-        """Emit skill activation, template read, and progressive-disclosure assertions + F1."""
+        """Emit skill activation, schema read, and progressive-disclosure assertions + F1."""
         skill_loaded = ctx.metadata.skill_loaded
-        template_read = any(
-            path.endswith(TEMPLATE_SUFFIX) for path in ctx.metadata.references_read
+        schema_read = any(
+            path.endswith(SCHEMA_SUFFIX) for path in ctx.metadata.references_read
         )
 
         expected = expected_references_for_files(
@@ -1153,12 +713,12 @@ class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
                     else f"Did not call `skill` tool with `{REVIEW_SKILL_NAME}`."
                 ),
             ),
-            "template_read": EvaluationReason(
-                value=template_read,
+            "schema_read": EvaluationReason(
+                value=schema_read,
                 reason=(
-                    f"Read `{TEMPLATE_SUFFIX}`."
-                    if template_read
-                    else f"Did not read `{TEMPLATE_SUFFIX}`."
+                    f"Read `{SCHEMA_SUFFIX}`."
+                    if schema_read
+                    else f"Did not read `{SCHEMA_SUFFIX}`."
                 ),
             ),
             "expected_refs_loaded": EvaluationReason(
@@ -1182,133 +742,6 @@ class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
                 reason=f"expected={sorted(expected)}, actual={sorted(actual)}.",
             ),
         }
-
-
-@dataclass
-class TemplateContractEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
-    """Verify marker framing, preamble hygiene, syntax-tree parseability, verdict, and counts."""
-
-    def get_evaluator_version(self) -> str:
-        """Return version identifier for template contract checks."""
-        return "v1"
-
-    def evaluate(
-        self,
-        ctx: EvaluatorContext[RunEvalInput, str, RunEvalMetadata],
-    ) -> EvaluatorOutput:
-        """Evaluate raw `review.md` contract compliance against extracted findings."""
-        marker_count = ctx.output.count(REVIEW_MARKER)
-        stripped = ctx.output.lstrip()
-        preamble_idx = _find_review_start_index(stripped)
-
-        if preamble_idx == 0:
-            preamble_ok = True
-            preamble_reason = "Output starts directly with the review template."
-        elif preamble_idx > 0:
-            preview = stripped[: min(preamble_idx, 80)].replace("\n", " ").strip()
-            preamble_ok = False
-            preamble_reason = (
-                f"Detected {preamble_idx} chars of preamble before review start: {preview!r}."
-            )
-        else:
-            preamble_ok = False
-            preamble_reason = "Neither review marker nor heading found in review.md."
-
-        if not ctx.metadata.template_parseable:
-            err = ctx.metadata.template_parse_error or "Review Markdown failed structural parsing."
-            return {
-                "single_review_marker": EvaluationReason(
-                    value=marker_count == 1,
-                    reason=f"Found {marker_count} `{REVIEW_MARKER}` marker(s) in review.md.",
-                ),
-                "no_leaked_preamble": EvaluationReason(
-                    value=preamble_ok,
-                    reason=preamble_reason,
-                ),
-                "template_parseable": EvaluationReason(value=False, reason=err),
-                "verdict_matches_severity": EvaluationReason(
-                    value=False,
-                    reason=f"Cannot verify verdict alignment: {err}",
-                ),
-                "counts_match_findings": EvaluationReason(
-                    value=False,
-                    reason=f"Cannot verify finding counts: {err}",
-                ),
-            }
-
-        actual_counts: dict[FindingSeverity, int] = {sev: 0 for sev in FindingSeverity}
-        for finding in ctx.metadata.findings:
-            actual_counts[finding.severity] += 1
-
-        expected_verdict = _expected_verdict_for_severities(actual_counts)
-        verdict_ok = ctx.metadata.verdict == expected_verdict
-        compact_actual = {sev.value.lower(): count for sev, count in actual_counts.items()}
-
-        problems: list[str] = []
-        for sev in FindingSeverity:
-            table_val = ctx.metadata.summary_counts.get(sev, 0)
-            actual_val = actual_counts[sev]
-            if table_val != actual_val:
-                problems.append(
-                    f"{sev.value.lower()}: summary_table={table_val}, extracted={actual_val}"
-                )
-
-        if ctx.metadata.empty_severity_headings:
-            empty_names = [sev.value.lower() for sev in ctx.metadata.empty_severity_headings]
-            problems.append(f"empty severity heading(s) present: {empty_names}")
-
-        if (
-            sum(ctx.metadata.summary_counts.values()) == 0
-            and not ctx.metadata.findings
-            and not ctx.metadata.has_no_issues_statement
-        ):
-            problems.append("Expected `No issues found.` when all counts are 0")
-
-        counts_ok = not problems
-        counts_reason = (
-            f"Summary table matches extracted findings {compact_actual}."
-            if counts_ok
-            else "; ".join(problems) + "."
-        )
-
-        return {
-            "single_review_marker": EvaluationReason(
-                value=marker_count == 1,
-                reason=f"Found {marker_count} `{REVIEW_MARKER}` marker(s) in review.md.",
-            ),
-            "no_leaked_preamble": EvaluationReason(
-                value=preamble_ok,
-                reason=preamble_reason,
-            ),
-            "template_parseable": EvaluationReason(
-                value=True,
-                reason="Review Markdown parsed cleanly via syntax tree.",
-            ),
-            "verdict_matches_severity": EvaluationReason(
-                value=verdict_ok,
-                reason=(
-                    f"Verdict `{ctx.metadata.verdict}` aligns with extracted severities {compact_actual}."
-                    if verdict_ok
-                    else (
-                        f"Verdict `{ctx.metadata.verdict}` disagrees with expected "
-                        f"`{expected_verdict}` for extracted severities {compact_actual}."
-                    )
-                ),
-            ),
-            "counts_match_findings": EvaluationReason(
-                value=counts_ok,
-                reason=counts_reason,
-            ),
-        }
-
-
-def _expected_verdict_for_severities(counts: Mapping[FindingSeverity, int]) -> str:
-    """Return required verdict (`REQUEST_CHANGES`, `COMMENT`, or `APPROVE`) for severity counts."""
-    if counts.get(FindingSeverity.BLOCKING, 0) > 0:
-        return "REQUEST_CHANGES"
-    if counts.get(FindingSeverity.IMPORTANT, 0) > 0:
-        return "COMMENT"
-    return "APPROVE"
 
 
 @dataclass
@@ -1535,7 +968,6 @@ def _format_finding_judge_prompt(
 def evaluate_review_artifact(
     *,
     artifact: ReviewArtifact,
-    parsed: ParsedReview,
     judge_model: Any,
     judge_model_label: str,
     max_concurrency: int = DEFAULT_COMMENT_CONCURRENCY,
@@ -1560,10 +992,6 @@ def evaluate_review_artifact(
         verdict=artifact.verdict,
         summary_counts=artifact.summary_counts,
         findings=artifact.findings,
-        empty_severity_headings=sorted(parsed.empty_severity_headings),
-        has_no_issues_statement=parsed.has_no_issues_statement,
-        template_parseable=artifact.template_parseable,
-        template_parse_error=artifact.template_parse_error,
     )
 
     run_dataset: Dataset[RunEvalInput, str, RunEvalMetadata] = Dataset(
@@ -1577,7 +1005,6 @@ def evaluate_review_artifact(
         ],
         evaluators=[
             SkillAndReferenceEvaluator(),
-            TemplateContractEvaluator(),
             TraceHealthEvaluator(),
         ],
     )
@@ -1592,7 +1019,7 @@ def evaluate_review_artifact(
         set_eval_attribute("skill_version", run_context.skill_version or "unknown")
         set_eval_attribute("session_id", run_meta.session_id)
         set_eval_attribute("verdict", artifact.verdict)
-        return artifact.review_markdown
+        return artifact.verdict
 
     run_report = run_dataset.evaluate_sync(
         _replay_run,
@@ -1689,37 +1116,6 @@ def _compute_set_f1(expected: set[str], actual: set[str]) -> float:
     return (2.0 * overlap) / (len(expected) + len(actual))
 
 
-def _find_review_start_index(text: str) -> int:
-    """Return index of the review marker or heading, or -1 if neither appears."""
-    indices = [
-        idx
-        for idx in (text.find(REVIEW_MARKER), text.find(REVIEW_HEADING))
-        if idx != -1
-    ]
-    return min(indices) if indices else -1
-
-
-def _find_missing_sections(body: str) -> list[str]:
-    """Return names of any required review template sections absent from `body`."""
-    checks = (
-        ("heading", _HEADING_RE),
-        ("verdict", _VERDICT_RE),
-        ("summary", _SUMMARY_RE),
-        ("findings_summary", _FINDINGS_SUMMARY_RE),
-        ("findings", _FINDINGS_RE),
-        ("scope_details", _DETAILS_TAG_RE),
-    )
-    return [name for name, pattern in checks if not pattern.search(body)]
-
-
-def _parse_table_counts(body: str) -> dict[str, int]:
-    """Extract numeric severity counts from the Findings Summary table."""
-    return {
-        severity: int(match.group(1)) if (match := pattern.search(body)) else 0
-        for severity, pattern in _SEVERITY_TABLE_PATTERNS.items()
-    }
-
-
 def compute_summary_metrics(
     *,
     run_report: EvaluationReport[RunEvalInput, str, RunEvalMetadata],
@@ -1787,17 +1183,6 @@ def serialize_evaluation_report(
     run_passed = sum(1 for item in run_assertions.values() if item["value"])
     run_pass_rate = (
         round(run_passed / len(run_assertions), 4) if run_assertions else 1.0
-    )
-
-    template_compliant = all(
-        bool(run_assertions.get(name, {}).get("value", False))
-        for name in (
-            "single_review_marker",
-            "no_leaked_preamble",
-            "template_parseable",
-            "verdict_matches_severity",
-            "counts_match_findings",
-        )
     )
 
     run_failures = [
@@ -1877,7 +1262,6 @@ def serialize_evaluation_report(
                 run_assertions.get("skill_loaded", {}).get("value", False)
             ),
             "references_read": derive_references_read(artifact.run_meta),
-            "template_compliant": template_compliant,
             "assertion_pass_rate": run_pass_rate,
             "assertions": run_assertions,
             "scores": run_scores,

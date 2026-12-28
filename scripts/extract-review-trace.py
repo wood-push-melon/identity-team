@@ -6,7 +6,7 @@
 #   "pydantic>=2,<3",
 # ]
 # ///
-"""Extract raw review Markdown and trace facts from OpenCode v2 NDJSON traces."""
+"""Extract structured review JSON and trace facts from OpenCode v2 NDJSON traces."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ Example:
   uv run scripts/extract-review-trace.py \\
     --trace trace.jsonl \\
     --session-json session.json \\
-    --review-out review.md \\
+    --review-out review.json \\
     --meta-out run-meta.json
 
 Exit codes:
@@ -299,8 +299,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if session_export := _load_session_export(args.session_json):
         apply_session_fallback(summary, session_export)
 
-    # Stage 3: Preserve raw assistant text without mutating markers or grading content.
-    stripped_text = summary.review_text.strip()
+    # Stage 3: Strip a single outer Markdown JSON fence if present without mutating payload content.
+    stripped_text = strip_json_fence(summary.review_text)
     review_body = f"{stripped_text}\n" if stripped_text else ""
 
     # Stage 4: Validate trace-only facts using the shared Pydantic model.
@@ -348,7 +348,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional `opencode session export --sanitize` JSON for fallback enrichment",
     )
-    parser.add_argument("--review-out", type=Path, required=True, help="Output review.md path")
+    parser.add_argument("--review-out", type=Path, required=True, help="Output review.json path")
     parser.add_argument("--meta-out", type=Path, required=True, help="Output run-meta.json path")
     parser.add_argument("--summary-out", type=Path, default=None, help="Optional summary MD path")
 
@@ -494,6 +494,15 @@ def _last_exported_text(messages: Sequence[_SessionMessage]) -> str:
             return text
 
     return ""
+
+
+def strip_json_fence(text: str) -> str:
+    """Unwrap a single outer ```json or ``` Markdown code fence when present."""
+    stripped = text.strip()
+    lines = stripped.splitlines()
+    if len(lines) >= 2 and lines[0].strip().lower() in {"```json", "```"} and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return stripped
 
 
 # --- Stage 3: Render Operational Telemetry Summary & Write Files ---

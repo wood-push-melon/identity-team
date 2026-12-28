@@ -360,7 +360,7 @@ jobs:
           uv run _central/scripts/extract-review-trace.py \
             --trace "$RUNNER_TEMP/review-artifacts/trace.jsonl" \
             --session-json "$RUNNER_TEMP/review-artifacts/session.json" \
-            --review-out "$RUNNER_TEMP/review-artifacts/review.md" \
+            --review-out "$RUNNER_TEMP/review-artifacts/review.json" \
             --meta-out "$RUNNER_TEMP/review-artifacts/run-meta.json" \
             --summary-out "$RUNNER_TEMP/review-artifacts/step-summary.md"
 
@@ -394,6 +394,16 @@ jobs:
             cat "$RUNNER_TEMP/review-artifacts/eval-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Render PR Review Comment from Structured JSON
+        if: success() && steps.pr.outputs.state == 'open'
+        id: render
+        run: |
+          set -euo pipefail
+
+          uv run _central/scripts/render-review-comment.py \
+            --review-json "$RUNNER_TEMP/review-artifacts/review.json" \
+            --output "$RUNNER_TEMP/review-artifacts/review.md"
+
       - name: Upload Trace & Review Evaluation Artifacts
         if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -404,6 +414,7 @@ jobs:
             ${{ runner.temp }}/review-artifacts/session.json
             ${{ runner.temp }}/review-artifacts/run-meta.json
             ${{ runner.temp }}/review-artifacts/run-context.json
+            ${{ runner.temp }}/review-artifacts/review.json
             ${{ runner.temp }}/review-artifacts/review.md
             ${{ runner.temp }}/review-artifacts/eval-report.json
             ${{ runner.temp }}/review-artifacts/eval-summary.md
@@ -423,20 +434,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! -s "$RUNNER_TEMP/review-artifacts/review.md" ]]; then
-            echo "::error::OpenCode exited 0 but produced an empty review output."
-            exit 1
-          fi
-
           SHORT_SHA="${HEAD_SHA:0:7}"
-          if grep -qF '<!-- OPENCODE_CODE_REVIEW -->' "$RUNNER_TEMP/review-artifacts/review.md"; then
-            cp "$RUNNER_TEMP/review-artifacts/review.md" "$RUNNER_TEMP/comment-body.md"
-          else
-            {
-              printf '<!-- OPENCODE_CODE_REVIEW -->\n'
-              cat "$RUNNER_TEMP/review-artifacts/review.md"
-            } > "$RUNNER_TEMP/comment-body.md"
-          fi
+          cp "$RUNNER_TEMP/review-artifacts/review.md" "$RUNNER_TEMP/comment-body.md"
           # shellcheck disable=SC2016 # backticks are literal Markdown, not command substitution
           printf '\n---\n<sub>Reviewed commit `%s` with `%s` · [Trace & Run Logs](%s)</sub>\n' \
             "$SHORT_SHA" "$MODEL" "$RUN_URL" >> "$RUNNER_TEMP/comment-body.md"

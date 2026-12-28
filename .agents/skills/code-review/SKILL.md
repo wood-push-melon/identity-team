@@ -3,7 +3,7 @@ name: code-review
 description: >
   Performs structured, read-only code reviews of pull requests, branch diffs,
   and uncommitted changes across Juju charms, Python, Go, Terraform, and
-  mixed-language repositories, producing a severity-graded Markdown report.
+  mixed-language repositories, producing a structured severity-graded JSON report.
   Use this skill whenever the user asks to review a PR, audit a diff, check
   code changes before merging, inspect a branch for bugs or security issues,
   or evaluate code quality and test coverage — even if they do not explicitly
@@ -35,8 +35,8 @@ metadata:
 
 Execute a rigorous, read-only code review of a pull request, branch diff, or
 working-tree change set. Route progressively to stack-specific checklists based
-on the files actually touched and emit a deterministic, severity-graded report
-formatted for GitHub pull request comments.
+on the files actually touched and emit a deterministic, severity-graded JSON
+report conforming to `assets/review-schema.json`.
 
 ---
 
@@ -137,21 +137,26 @@ Assign every verified issue to exactly one tier:
 
 ---
 
-### Step 5: Format Output & Self-Validate
+### Step 5: Emit Structured JSON & Self-Validate
 
-1. Read `assets/review-template.md` and format the entire review strictly
-   according to that template.
-2. Run this self-validation check before emitting the final response:
-   - [ ] Line 1 is verbatim `<!-- OPENCODE_CODE_REVIEW -->` with no leading text
-         or code fence wrapping the whole document.
-   - [ ] Every finding cites an exact, verified `path:line` from the inspected
-         files and states **What**, **Why**, and a concrete **Fix**.
-   - [ ] Severity counts in **Findings Summary** match the numbered items listed
-         under **Findings**, and empty severity subsections are omitted.
-   - [ ] **Verdict** matches the highest severity present:
-         - Any `🔴 BLOCKING` -> `REQUEST_CHANGES`
-         - Zero `🔴 BLOCKING` and >= 1 `🟠 IMPORTANT` -> `COMMENT`
-         - Zero `🔴 BLOCKING` and zero `🟠 IMPORTANT` -> `APPROVE`
+1. Read `assets/review-schema.json` and emit the entire review strictly as a
+   single JSON object conforming to that schema (either raw JSON or wrapped in
+   a single ```` ```json ```` code fence, with no surrounding prose).
+2. Author **only** semantic fields (`summary`, `stacks`, and `findings`). Do
+   **not** include computed fields such as `verdict`, severity counts, or scope
+   totals.
+3. Run this self-validation check before emitting the final response:
+   - [ ] Output is valid JSON with no extra keys outside
+         `assets/review-schema.json` and no prose before or after it.
+   - [ ] `summary` concisely covers what changed, risk, and merge readiness;
+         `stacks` lists the detected stacks; `findings` is `[]` when clean.
+   - [ ] Every finding uses `severity` (`BLOCKING`, `IMPORTANT`, or
+         `SUGGESTION`), a verified repo-relative `file_path`, 1-indexed
+         `line_start` (and optional `line_end >= line_start`), `title`, `what`,
+         `why`, and a `fix` object with `instruction` plus optional unfenced
+         `code_snippet` and `code_language`.
+   - [ ] `fix.code_snippet` contains raw source code only (no triple-backtick
+         Markdown fences).
 
 ---
 

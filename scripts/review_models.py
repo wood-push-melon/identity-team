@@ -3,10 +3,23 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+_CONSECUTIVE_BACKTICKS_RE = re.compile(r"`+")
+
+
+def markdown_fence(snippet: str) -> str:
+    """Return a backtick fence strictly longer than any consecutive backticks in `snippet`.
+
+    Prevents embedded backtick sequences (for example, Markdown or docstring examples)
+    from prematurely closing the surrounding CommonMark fenced code block.
+    """
+    longest = max((len(match) for match in _CONSECUTIVE_BACKTICKS_RE.findall(snippet)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 class TokenUsage(BaseModel):
@@ -95,8 +108,148 @@ class EvalCorrelation(BaseModel):
     session_id: str = ""
 
 
+class FindingFix(BaseModel):
+    """Structured remediation guidance for a single code-review finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    instruction: str = Field(
+        min_length=1,
+        description="Concise prose describing how to fix the finding.",
+    )
+    code_snippet: str | None = Field(
+        default=None,
+        description="Optional raw replacement or example code without Markdown code fences.",
+    )
+    code_language: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9_+.#-]+$",
+        description="Optional syntax-highlighting language identifier for code_snippet.",
+    )
+
+    def format_text(self) -> str:
+        """Format remediation prose and optional code snippet for judge prompts."""
+        snippet = (self.code_snippet or "").rstrip("\r\n")
+        if not snippet.strip():
+            return self.instruction
+        fence = markdown_fence(snippet)
+        lang = self.code_language or ""
+        return f"{self.instruction}\n{fence}{lang}\n{snippet}\n{fence}"
+
+
+class ReviewFindingItem(BaseModel):
+    """Model-authored structured finding conforming to `assets/review-schema.json`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    severity: FindingSeverity
+    file_path: str = Field(
+        min_length=1,
+        description="Repository-relative file path for the finding.",
+    )
+    line_start: int = Field(
+        ge=1,
+        description="1-indexed starting line number in file_path.",
+    )
+    line_end: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-indexed ending line number (>= line_start); defaults to line_start.",
+    )
+    title: str = Field(min_length=1, description="Short issue title.")
+    what: str = Field(min_length=1, description="Exact defect observed at the citation.")
+    why: str = Field(min_length=1, description="Concrete impact or risk.")
+    fix: FindingFix
+
+    @model_validator(mode="after")
+    def _validate_line_span(self) -> Self:
+        if self.line_end is None:
+            self.line_end = self.line_start
+        if self.line_end < self.line_start:
+            raise ValueError(
+                f"line_end ({self.line_end}) must be >= line_start ({self.line_start})"
+            )
+        return self
+
+    @property
+    def citation(self) -> str:
+        """Format `path:start[-end]` citation string."""
+        if self.line_end is None or self.line_end == self.line_start:
+            return f"{self.file_path}:{self.line_start}"
+        return f"{self.file_path}:{self.line_start}-{self.line_end}"
+
+
+class ReviewOutput(BaseModel):
+    """Canonical semantic-only JSON output emitted by the `code-review` skill."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(
+        min_length=1,
+        description="Concise 2-4 sentence summary of changes, risk, and merge readiness.",
+    )
+    stacks: list[str] = Field(
+        description="Detected technology stacks relevant to the reviewed diff.",
+    )
+    findings: list[ReviewFindingItem] = Field(
+        description="Discrete review findings; empty list when no issues are found.",
+    )
+
+    def summary_counts(self) -> dict[FindingSeverity, int]:
+        """Compute deterministic finding totals per severity tier."""
+        return compute_summary_counts(self.findings)
+
+    def verdict(self) -> str:
+        """Compute deterministic review verdict from finding severities."""
+        return compute_verdict(self.summary_counts())
+
+    def to_review_findings(self) -> list[ReviewFinding]:
+        """Normalize model-authored findings into evaluator `ReviewFinding` records."""
+        ordinals: dict[FindingSeverity, int] = {sev: 0 for sev in FindingSeverity}
+        normalized: list[ReviewFinding] = []
+        for item in self.findings:
+            ordinals[item.severity] += 1
+            finding_id = (
+                f"{item.severity.lower()}-{ordinals[item.severity]}"
+                f":{item.file_path}:{item.line_start}"
+            )
+            normalized.append(
+                ReviewFinding(
+                    finding_id=finding_id,
+                    severity=item.severity,
+                    file_path=item.file_path,
+                    line_start=item.line_start,
+                    line_end=item.line_end,
+                    title=item.title,
+                    what=item.what,
+                    why=item.why,
+                    fix=item.fix.format_text(),
+                )
+            )
+        return normalized
+
+
+def compute_summary_counts(
+    findings: list[ReviewFindingItem] | list[ReviewFinding],
+) -> dict[FindingSeverity, int]:
+    """Return deterministic finding counts keyed by every `FindingSeverity` tier."""
+    counts: dict[FindingSeverity, int] = {sev: 0 for sev in FindingSeverity}
+    for finding in findings:
+        counts[finding.severity] += 1
+    return counts
+
+
+def compute_verdict(counts: dict[FindingSeverity, int]) -> str:
+    """Return required verdict (`REQUEST_CHANGES`, `COMMENT`, or `APPROVE`) for severity counts."""
+    if counts.get(FindingSeverity.BLOCKING, 0) > 0:
+        return "REQUEST_CHANGES"
+    if counts.get(FindingSeverity.IMPORTANT, 0) > 0:
+        return "COMMENT"
+    return "APPROVE"
+
+
 class ReviewFinding(BaseModel):
-    """Discrete code-review finding extracted from raw review output."""
+    """Discrete normalized code-review finding evaluated by `CommentDataset`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -109,7 +262,6 @@ class ReviewFinding(BaseModel):
     what: str = ""
     why: str = ""
     fix: str = ""
-    raw_markdown: str = ""
 
     @model_validator(mode="after")
     def _validate_line_span(self) -> Self:
@@ -203,13 +355,10 @@ class ReviewArtifact(BaseModel):
     correlation: EvalCorrelation
     run_meta: RunMeta
     run_context: RunContext = Field(default_factory=RunContext)
-    review_markdown: str
     verdict: str = "UNKNOWN"
     summary_counts: dict[FindingSeverity, int] = Field(default_factory=dict)
     changed_files: list[str] = Field(default_factory=list)
     has_charmcraft_yaml: bool = False
-    template_parseable: bool = True
-    template_parse_error: str | None = None
     findings: list[ReviewFinding] = Field(default_factory=list)
     evidence: dict[str, FindingEvidence] = Field(default_factory=dict)
 

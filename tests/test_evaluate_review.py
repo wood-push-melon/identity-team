@@ -3,7 +3,6 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "markdown-it-py>=3.0.0,<5",
 #   "pydantic-evals>=2.84.0,<3",
 #   "pydantic-ai-slim[openrouter]>=2.84.0,<3",
 # ]
@@ -36,10 +35,13 @@ if SCRIPTS_DIR not in sys.path:
 from review_models import (  # noqa: E402
     EvalCorrelation,
     FindingEvidence,
+    FindingFix,
     FindingSeverity,
     FindingVerdict,
     ReviewArtifact,
     ReviewFinding,
+    ReviewFindingItem,
+    ReviewOutput,
     RunContext,
     RunMeta,
     SummaryMetrics,
@@ -96,46 +98,33 @@ def _make_run_context(**overrides) -> RunContext:
     return RunContext.model_validate(base)
 
 
-def _make_valid_review(
+def _make_valid_review_output(
+    findings: list[ReviewFindingItem] | None = None,
     *,
-    verdict: str = "REQUEST_CHANGES",
-    blocking: int = 1,
-    important: int = 0,
-    suggestion: int = 0,
-    findings_body: str = (
-        "#### 🔴 BLOCKING\n\n"
-        "1. **`src/app.py:2` — Missing guard**\n"
-        "   - **What:** Unchecked access.\n"
-        "   - **Why:** Crashes at runtime.\n"
-        "   - **Fix:** Guard before use.\n"
-    ),
-    marker_prefix: str = "<!-- OPENCODE_CODE_REVIEW -->\n",
-) -> str:
-    return (
-        f"{marker_prefix}"
-        "## 🤖 Automated Code Review\n\n"
-        f"**Verdict:** `{verdict}` · **Stacks:** `Python`\n\n"
-        "### Summary\n\nConcise review summary.\n\n"
-        "### Findings Summary\n\n"
-        "| Severity | Count |\n"
-        "| --- | --- |\n"
-        f"| 🔴 BLOCKING | `{blocking}` |\n"
-        f"| 🟠 IMPORTANT | `{important}` |\n"
-        f"| 🟡 SUGGESTION | `{suggestion}` |\n\n"
-        "### Findings\n\n"
-        f"{findings_body}\n"
-        "<details>\n"
-        "<summary>Review Scope & Checklist</summary>\n\n"
-        "- **Base → Head:** `main` → `abc1234`\n"
-        "- **Files Reviewed:** `1` changed (`0` vendored/generated skipped)\n"
-        "- **Checklists Applied:** `references/python.md`\n\n"
-        "</details>\n"
+    summary: str = "Concise review summary.",
+    stacks: list[str] | None = None,
+) -> ReviewOutput:
+    default_findings = [
+        ReviewFindingItem(
+            severity=FindingSeverity.BLOCKING,
+            file_path="src/app.py",
+            line_start=2,
+            title="Missing guard",
+            what="Unchecked access.",
+            why="Crashes at runtime.",
+            fix=FindingFix(instruction="Guard before use."),
+        )
+    ]
+    return ReviewOutput(
+        summary=summary,
+        stacks=stacks if stacks is not None else ["Python"],
+        findings=default_findings if findings is None else findings,
     )
 
 
 def _make_run_eval_ctx(
     *,
-    output: str = "",
+    review_output: ReviewOutput | None = None,
     run_meta: RunMeta | None = None,
     run_context: RunContext | None = None,
     changed_files: list[str] | None = None,
@@ -146,7 +135,9 @@ def _make_run_eval_ctx(
 ) -> EvaluatorContext:
     meta = run_meta if run_meta is not None else _make_run_meta()
     context = run_context if run_context is not None else _make_run_context()
-    parsed = eval_mod.parse_review_markdown(output) if output else None
+    verdict = review_output.verdict() if review_output is not None else "UNKNOWN"
+    counts = review_output.summary_counts() if review_output is not None else {}
+    findings = review_output.to_review_findings() if review_output is not None else []
     return EvaluatorContext(
         name="run-case",
         inputs=eval_mod.RunEvalInput(
@@ -179,20 +170,12 @@ def _make_run_eval_ctx(
                 if denied_tool_calls is None
                 else denied_tool_calls
             ),
-            verdict=parsed.verdict if parsed else "UNKNOWN",
-            summary_counts=parsed.summary_counts if parsed else {},
-            findings=parsed.findings if parsed else [],
-            empty_severity_headings=(
-                sorted(parsed.empty_severity_headings) if parsed else []
-            ),
-            has_no_issues_statement=(
-                parsed.has_no_issues_statement if parsed else False
-            ),
-            template_parseable=parsed.template_parseable if parsed else False,
-            template_parse_error=parsed.parse_error if parsed else "Empty review.",
+            verdict=verdict,
+            summary_counts=counts,
+            findings=findings,
         ),
         expected_output=None,
-        output=output,
+        output=verdict,
         duration=0.1,
         _span_tree=mock.MagicMock(),
         attributes={},
@@ -274,7 +257,8 @@ class EvaluateReviewTests(unittest.TestCase):
             ),
             run_meta=_make_run_meta(session_id="ses_9"),
             run_context=_make_run_context(pr_number=9),
-            review_markdown="<!-- OPENCODE_CODE_REVIEW -->",
+            verdict="REQUEST_CHANGES",
+            summary_counts={FindingSeverity.BLOCKING: 1},
             findings=[single_line],
             evidence={
                 single_line.finding_id: FindingEvidence(
@@ -293,7 +277,6 @@ class EvaluateReviewTests(unittest.TestCase):
             ReviewArtifact(
                 correlation=EvalCorrelation(case_id="owner/repo#9"),
                 run_meta=_make_run_meta(),
-                review_markdown="raw",
                 findings=[single_line],
                 evidence={"orphan-id": FindingEvidence()},
             )
@@ -303,87 +286,76 @@ class EvaluateReviewTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             SummaryMetrics(verified_actionable_rate=1.5)
 
-    def test_markdown_ast_extraction_handles_fences_clean_reviews_and_malformed_inputs(
-        self,
-    ) -> None:
-        complex_findings = (
-            "#### 🔴 BLOCKING\n\n"
-            "1. **`src/charm.py:42-46` — Unguarded secret read**\n"
-            "   - **What:** Reads `secret['token']` without checking presence.\n"
-            "   - **Why:** Raises `KeyError` during relation-changed hook.\n"
-            "   - **Fix:**\n\n"
-            "     ```python\n"
-            "     # #### 🔴 BLOCKING fake heading inside fence\n"
-            "     # 1. Numbered comment inside fence\n"
-            "     1. token = secret.get('token')\n"
-            "     if token is None:\n"
-            "         return\n"
-            "     ```\n\n"
-            "2. **src/charm.py:80 - Missing timeout**\n"
-            "  - **What:** `requests.get(url)` omits timeout.\n"
-            "  - **Why:** Hangs unit indefinitely.\n"
-            "  - **Fix:** Pass `timeout=10`.\n\n"
-            "#### 🟡 SUGGESTION\n\n"
-            "1. **Unanchored style observation**\n"
-            "   - **What:** Helper could be private.\n"
-            "   - **Why:** Reduces public surface.\n"
-            "   - **Fix:** Prefix with `_`.\n"
+    def test_normalize_review_artifact_from_json_and_fallback_on_none(self) -> None:
+        review = ReviewOutput(
+            summary="Found complex fix and clean finding.",
+            stacks=["Juju Charm", "Python"],
+            findings=[
+                ReviewFindingItem(
+                    severity=FindingSeverity.BLOCKING,
+                    file_path="src/charm.py",
+                    line_start=42,
+                    line_end=46,
+                    title="Unguarded secret read",
+                    what="Reads `secret['token']` without checking presence.",
+                    why="Raises `KeyError` during relation-changed hook.",
+                    fix=FindingFix(
+                        instruction="Check token presence before reading.",
+                        code_snippet=(
+                            "# #### 🔴 BLOCKING fake heading\n"
+                            "1. token = secret.get('token')\n"
+                            "if token is None:\n"
+                            "    return"
+                        ),
+                        code_language="python",
+                    ),
+                ),
+                ReviewFindingItem(
+                    severity=FindingSeverity.IMPORTANT,
+                    file_path="src/charm.py",
+                    line_start=80,
+                    title="Missing timeout",
+                    what="`requests.get(url)` omits timeout.",
+                    why="Hangs unit indefinitely.",
+                    fix=FindingFix(instruction="Pass `timeout=10`."),
+                ),
+            ],
         )
-        review_md = _make_valid_review(
-            verdict="REQUEST_CHANGES",
-            blocking=2,
-            important=0,
-            suggestion=1,
-            findings_body=complex_findings,
+        artifact = eval_mod.normalize_review_artifact(
+            run_meta=_make_run_meta(),
+            run_context=_make_run_context(),
+            review_output=review,
+            repo_dir=None,
+            pr_diff="",
+            changed_files=["src/charm.py"],
         )
-        parsed = eval_mod.parse_review_markdown(review_md)
-        self.assertTrue(parsed.template_parseable)
-        self.assertEqual(len(parsed.findings), 3)
+        self.assertEqual(artifact.verdict, "REQUEST_CHANGES")
+        self.assertEqual(len(artifact.findings), 2)
+        self.assertIn("# #### 🔴 BLOCKING fake heading", artifact.findings[0].fix)
+        self.assertIn("1. token = secret.get('token')", artifact.findings[0].fix)
+        self.assertEqual(artifact.findings[1].fix, "Pass `timeout=10`.")
 
-        first, second, third = parsed.findings
-        self.assertEqual(first.severity, FindingSeverity.BLOCKING)
-        self.assertEqual(first.file_path, "src/charm.py")
-        self.assertEqual(first.line_start, 42)
-        self.assertEqual(first.line_end, 46)
-        self.assertEqual(first.title, "Unguarded secret read")
-        self.assertIn("KeyError", first.why)
-        self.assertIn("```python", first.fix)
-        self.assertIn("1. token = secret.get('token')", first.fix)
-
-        self.assertEqual(second.file_path, "src/charm.py")
-        self.assertEqual(second.line_start, 80)
-        self.assertEqual(second.line_end, 80)
-        self.assertEqual(second.what, "`requests.get(url)` omits timeout.")
-        self.assertEqual(second.fix, "Pass `timeout=10`.")
-
-        self.assertEqual(third.severity, FindingSeverity.SUGGESTION)
-        self.assertIsNone(third.file_path)
-        self.assertIsNone(third.line_start)
-        self.assertEqual(third.title, "Unanchored style observation")
-
-        clean_review = _make_valid_review(
-            verdict="APPROVE",
-            blocking=0,
-            important=0,
-            suggestion=0,
-            findings_body="No issues found.\n",
+        clean_art = eval_mod.normalize_review_artifact(
+            run_meta=_make_run_meta(),
+            run_context=_make_run_context(),
+            review_output=ReviewOutput(summary="Clean.", stacks=["Python"], findings=[]),
+            repo_dir=None,
+            pr_diff="",
+            changed_files=["src/charm.py"],
         )
-        clean_parsed = eval_mod.parse_review_markdown(clean_review)
-        self.assertTrue(clean_parsed.template_parseable)
-        self.assertTrue(clean_parsed.has_no_issues_statement)
-        self.assertEqual(clean_parsed.findings, [])
+        self.assertEqual(clean_art.verdict, "APPROVE")
+        self.assertEqual(clean_art.findings, [])
 
-        for malformed in (
-            "## Random text without required sections\n",
-            _make_valid_review(findings_body="1. **`src/app.py:1` — No severity heading**\n"),
-            _make_valid_review(findings_body="#### 🔵 UNKNOWN\n\n1. **`a.py:1` — Bad**\n"),
-            _make_valid_review(
-                findings_body="No issues found.\n\n#### 🔴 BLOCKING\n\n1. **`a.py:1` — Mixed**\n"
-            ),
-        ):
-            bad_parsed = eval_mod.parse_review_markdown(malformed)
-            self.assertFalse(bad_parsed.template_parseable)
-            self.assertEqual(bad_parsed.findings, [])
+        fallback_art = eval_mod.normalize_review_artifact(
+            run_meta=_make_run_meta(),
+            run_context=_make_run_context(),
+            review_output=None,
+            repo_dir=None,
+            pr_diff="",
+            changed_files=["src/charm.py"],
+        )
+        self.assertEqual(fallback_art.verdict, "UNKNOWN")
+        self.assertEqual(fallback_art.findings, [])
 
     def test_bounded_finding_evidence_slices_thirty_line_window_and_file_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -505,8 +477,8 @@ class EvaluateReviewTests(unittest.TestCase):
 
     def test_skill_and_reference_evaluator_exact_partial_extra_and_zero_ref(self) -> None:
         evaluator = eval_mod.SkillAndReferenceEvaluator()
-        long_template = (
-            "/opt/skills/" + "nested/" * 30 + "code-review/assets/review-template.md"
+        long_schema = (
+            "/opt/skills/" + "nested/" * 30 + "code-review/assets/review-schema.json"
         )
         meta_loaded = _make_run_meta(
             tool_calls=[
@@ -518,7 +490,7 @@ class EvaluateReviewTests(unittest.TestCase):
                 {
                     "tool": "read",
                     "status": "completed",
-                    "target": long_template,
+                    "target": long_schema,
                 },
                 {
                     "tool": "read",
@@ -542,7 +514,7 @@ class EvaluateReviewTests(unittest.TestCase):
             )
         )
         self.assertTrue(exact["skill_loaded"].value)
-        self.assertTrue(exact["template_read"].value)
+        self.assertTrue(exact["schema_read"].value)
         self.assertTrue(exact["expected_refs_loaded"].value)
         self.assertTrue(exact["no_irrelevant_refs"].value)
         self.assertEqual(exact["progressive_disclosure_f1"].value, 1.0)
@@ -551,7 +523,7 @@ class EvaluateReviewTests(unittest.TestCase):
         partial = evaluator.evaluate(
             _make_run_eval_ctx(
                 skill_loaded=True,
-                references_read=[long_template, "/opt/skills/references/python.md"],
+                references_read=[long_schema, "/opt/skills/references/python.md"],
                 changed_files=["charmcraft.yaml", "src/charm.py"],
                 has_charmcraft_yaml=True,
             )
@@ -575,7 +547,7 @@ class EvaluateReviewTests(unittest.TestCase):
             )
         )
         self.assertFalse(overloaded["skill_loaded"].value)
-        self.assertFalse(overloaded["template_read"].value)
+        self.assertFalse(overloaded["schema_read"].value)
         self.assertTrue(overloaded["expected_refs_loaded"].value)
         self.assertFalse(overloaded["no_irrelevant_refs"].value)
         self.assertEqual(overloaded["progressive_disclosure_f1"].value, 0.4)
@@ -584,58 +556,15 @@ class EvaluateReviewTests(unittest.TestCase):
         zero_ref = evaluator.evaluate(
             _make_run_eval_ctx(
                 skill_loaded=True,
-                references_read=[long_template],
+                references_read=[long_schema],
                 changed_files=["docs/architecture.md", "Makefile"],
                 has_charmcraft_yaml=False,
             )
         )
+        self.assertTrue(zero_ref["schema_read"].value)
         self.assertTrue(zero_ref["expected_refs_loaded"].value)
         self.assertTrue(zero_ref["no_irrelevant_refs"].value)
         self.assertEqual(zero_ref["progressive_disclosure_f1"].value, 1.0)
-
-    def test_template_contract_evaluator_verifies_ast_counts_verdict_and_preamble(
-        self,
-    ) -> None:
-        evaluator = eval_mod.TemplateContractEvaluator()
-
-        valid_res = evaluator.evaluate(_make_run_eval_ctx(output=_make_valid_review()))
-        for name in (
-            "single_review_marker",
-            "no_leaked_preamble",
-            "template_parseable",
-            "verdict_matches_severity",
-            "counts_match_findings",
-        ):
-            self.assertTrue(valid_res[name].value, msg=name)
-
-        # Table reports 0 blocking + APPROVE, while 1 BLOCKING finding is extracted.
-        mismatch_md = _make_valid_review(verdict="APPROVE", blocking=0)
-        mismatch_res = evaluator.evaluate(_make_run_eval_ctx(output=mismatch_md))
-        self.assertTrue(mismatch_res["template_parseable"].value)
-        self.assertFalse(mismatch_res["verdict_matches_severity"].value)
-        self.assertFalse(mismatch_res["counts_match_findings"].value)
-        self.assertIn("summary_table=0, extracted=1", mismatch_res["counts_match_findings"].reason)
-
-        # Leaked preamble + duplicate marker + empty severity heading.
-        empty_heading_md = (
-            "Let me summarize:\n\n"
-            "<!-- OPENCODE_CODE_REVIEW -->\n"
-            + _make_valid_review(
-                verdict="APPROVE",
-                blocking=0,
-                findings_body="#### 🔴 BLOCKING\n\nNo issues found.\n",
-            )
-        )
-        empty_res = evaluator.evaluate(_make_run_eval_ctx(output=empty_heading_md))
-        self.assertFalse(empty_res["single_review_marker"].value)
-        self.assertFalse(empty_res["no_leaked_preamble"].value)
-        self.assertTrue(empty_res["template_parseable"].value)
-        self.assertFalse(empty_res["counts_match_findings"].value)
-
-        malformed_res = evaluator.evaluate(_make_run_eval_ctx(output="## Broken output\n"))
-        self.assertFalse(malformed_res["template_parseable"].value)
-        self.assertFalse(malformed_res["verdict_matches_severity"].value)
-        self.assertFalse(malformed_res["counts_match_findings"].value)
 
     def test_trace_health_evaluator_detects_denials_loops_and_records_telemetry(
         self,
@@ -658,7 +587,9 @@ class EvaluateReviewTests(unittest.TestCase):
                 {"tool": "read", "status": "completed", "duration_ms": 20, "target": "src/app.py"},
             ],
         )
-        ctx = _make_run_eval_ctx(output=_make_valid_review(), run_meta=healthy_meta)
+        ctx = _make_run_eval_ctx(
+            review_output=_make_valid_review_output(), run_meta=healthy_meta
+        )
         healthy_res = evaluator.evaluate(ctx)
         self.assertTrue(healthy_res["clean_exit"].value)
         self.assertTrue(healthy_res["no_tool_error_loops"].value)
@@ -760,7 +691,9 @@ class EvaluateReviewTests(unittest.TestCase):
         # CLI fails fast when OPENROUTER_API_KEY is missing or explicit same-family judge is passed.
         with tempfile.TemporaryDirectory() as tmp:
             art_dir = Path(tmp)
-            (art_dir / "review.md").write_text(_make_valid_review(), encoding="utf-8")
+            (art_dir / "review.json").write_text(
+                _make_valid_review_output().model_dump_json(), encoding="utf-8"
+            )
             (art_dir / "run-meta.json").write_text(
                 _make_run_meta().model_dump_json(),
                 encoding="utf-8",
@@ -855,22 +788,17 @@ class EvaluateReviewTests(unittest.TestCase):
             )
 
             # 1. Zero-finding clean review skips CommentDataset completely (0 LLM calls).
-            clean_md = _make_valid_review(
-                verdict="APPROVE",
-                blocking=0,
-                findings_body="No issues found.\n",
-            )
-            clean_artifact, clean_parsed = eval_mod.normalize_review_artifact(
+            clean_output = _make_valid_review_output(findings=[])
+            clean_artifact = eval_mod.normalize_review_artifact(
                 run_meta=_make_run_meta(),
                 run_context=_make_run_context(),
-                review_md=clean_md,
+                review_output=clean_output,
                 repo_dir=repo_dir,
                 pr_diff="",
                 changed_files=["src/app.py"],
             )
             run_rep_zero, comment_rep_zero = eval_mod.evaluate_review_artifact(
                 artifact=clean_artifact,
-                parsed=clean_parsed,
                 judge_model=judge_double,
                 judge_model_label="openrouter:google/gemini-2.5-pro",
             )
@@ -879,45 +807,56 @@ class EvaluateReviewTests(unittest.TestCase):
             self.assertEqual(len(call_prompts), 0)
 
             # 2. Four findings: 1 ungrounded (missing file -> short-circuits) + 3 grounded -> exactly 3 LLM calls.
-            four_findings_body = (
-                "#### 🔴 BLOCKING\n\n"
-                "1. **`src/missing.py:9` — Hallucinated file**\n"
-                "   - **What:** Invented module.\n"
-                "   - **Why:** None.\n"
-                "   - **Fix:** None.\n\n"
-                "2. **`src/app.py:3` — Real crash**\n"
-                "   - **What:** `raw` can be None.\n"
-                "   - **Why:** Raises AttributeError.\n"
-                "   - **Fix:** Guard `if raw is None:`.\n\n"
-                "#### 🟠 IMPORTANT\n\n"
-                "1. **`src/app.py:2` — Already guarded**\n"
-                "   - **What:** Claims `token` is unchecked.\n"
-                "   - **Why:** Crash risk.\n"
-                "   - **Fix:** Check `token`.\n\n"
-                "#### 🟡 SUGGESTION\n\n"
-                "1. **`src/app.py:4` — Rename variable**\n"
-                "   - **What:** `val` is terse.\n"
-                "   - **Why:** Style preference.\n"
-                "   - **Fix:** Rename to `value`.\n"
+            multi_output = _make_valid_review_output(
+                findings=[
+                    ReviewFindingItem(
+                        severity=FindingSeverity.BLOCKING,
+                        file_path="src/missing.py",
+                        line_start=9,
+                        title="Hallucinated file",
+                        what="Invented module.",
+                        why="None.",
+                        fix=FindingFix(instruction="None."),
+                    ),
+                    ReviewFindingItem(
+                        severity=FindingSeverity.BLOCKING,
+                        file_path="src/app.py",
+                        line_start=3,
+                        title="Real crash",
+                        what="`raw` can be None.",
+                        why="Raises AttributeError.",
+                        fix=FindingFix(instruction="Guard `if raw is None:`."),
+                    ),
+                    ReviewFindingItem(
+                        severity=FindingSeverity.IMPORTANT,
+                        file_path="src/app.py",
+                        line_start=2,
+                        title="Already guarded",
+                        what="Claims `token` is unchecked.",
+                        why="Crash risk.",
+                        fix=FindingFix(instruction="Check `token`."),
+                    ),
+                    ReviewFindingItem(
+                        severity=FindingSeverity.SUGGESTION,
+                        file_path="src/app.py",
+                        line_start=4,
+                        title="Rename variable",
+                        what="`val` is terse.",
+                        why="Style preference.",
+                        fix=FindingFix(instruction="Rename to `value`."),
+                    ),
+                ]
             )
-            multi_md = _make_valid_review(
-                verdict="REQUEST_CHANGES",
-                blocking=2,
-                important=1,
-                suggestion=1,
-                findings_body=four_findings_body,
-            )
-            artifact, parsed = eval_mod.normalize_review_artifact(
+            artifact = eval_mod.normalize_review_artifact(
                 run_meta=_make_run_meta(),
                 run_context=_make_run_context(),
-                review_md=multi_md,
+                review_output=multi_output,
                 repo_dir=repo_dir,
                 pr_diff="diff --git a/src/app.py b/src/app.py\n+x = raw.split()\n",
                 changed_files=["src/app.py"],
             )
             run_rep, comment_rep = eval_mod.evaluate_review_artifact(
                 artifact=artifact,
-                parsed=parsed,
                 judge_model=judge_double,
                 judge_model_label="openrouter:google/gemini-2.5-pro",
             )
@@ -988,23 +927,27 @@ class EvaluateReviewTests(unittest.TestCase):
             app_py.write_text("if x is None:\n    return\ny.boom()\n", encoding="utf-8")
 
             # 1. Multi-finding run (1 verified actionable, 1 disproved -> 0.5 / 0.5 / 0.0)
-            two_findings_md = _make_valid_review(
-                verdict="REQUEST_CHANGES",
-                blocking=1,
-                important=1,
-                suggestion=0,
-                findings_body=(
-                    "#### 🔴 BLOCKING\n\n"
-                    "1. **`src/app.py:3` — Valid bug**\n"
-                    "   - **What:** `y` unguarded.\n"
-                    "   - **Why:** Crashes.\n"
-                    "   - **Fix:** Guard `y`.\n\n"
-                    "#### 🟠 IMPORTANT\n\n"
-                    "1. **`src/app.py:2` — False alarm**\n"
-                    "   - **What:** Claims `x` unguarded.\n"
-                    "   - **Why:** Crash.\n"
-                    "   - **Fix:** Guard `x`.\n"
-                ),
+            two_findings_output = _make_valid_review_output(
+                findings=[
+                    ReviewFindingItem(
+                        severity=FindingSeverity.BLOCKING,
+                        file_path="src/app.py",
+                        line_start=3,
+                        title="Valid bug",
+                        what="`y` unguarded.",
+                        why="Crashes.",
+                        fix=FindingFix(instruction="Guard `y`."),
+                    ),
+                    ReviewFindingItem(
+                        severity=FindingSeverity.IMPORTANT,
+                        file_path="src/app.py",
+                        line_start=2,
+                        title="False alarm",
+                        what="Claims `x` unguarded.",
+                        why="Crash.",
+                        fix=FindingFix(instruction="Guard `x`."),
+                    ),
+                ]
             )
             meta = _make_run_meta(
                 session_id="ses_multi",
@@ -1013,7 +956,7 @@ class EvaluateReviewTests(unittest.TestCase):
                     {
                         "tool": "read",
                         "status": "completed",
-                        "target": "/opt/skills/code-review/assets/review-template.md",
+                        "target": "/opt/skills/code-review/assets/review-schema.json",
                     },
                     {
                         "tool": "read",
@@ -1029,17 +972,16 @@ class EvaluateReviewTests(unittest.TestCase):
                 head_sha="head456",
                 model="openrouter/deepseek/deepseek-v4-flash",
             )
-            artifact, parsed = eval_mod.normalize_review_artifact(
+            artifact = eval_mod.normalize_review_artifact(
                 run_meta=meta,
                 run_context=ctx,
-                review_md=two_findings_md,
+                review_output=two_findings_output,
                 repo_dir=repo_dir,
                 pr_diff="diff --git a/src/app.py b/src/app.py\n+y.boom()\n",
                 changed_files=["src/app.py"],
             )
             run_rep, comment_rep = eval_mod.evaluate_review_artifact(
                 artifact=artifact,
-                parsed=parsed,
                 judge_model=judge_double,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
@@ -1059,6 +1001,7 @@ class EvaluateReviewTests(unittest.TestCase):
             self.assertEqual(payload["summary_metrics"]["false_positive_rate"], 0.5)
             self.assertEqual(payload["summary_metrics"]["nitpick_rate"], 0.0)
             self.assertEqual(payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
+            self.assertNotIn("template_compliant", payload["run_evaluation"])
             self.assertEqual(len(payload["finding_evaluations"]), 2)
             self.assertTrue(payload["finding_evaluations"][0]["verified_actionable"])
             self.assertFalse(payload["finding_evaluations"][1]["verified_actionable"])
@@ -1069,22 +1012,16 @@ class EvaluateReviewTests(unittest.TestCase):
             self.assertIn("`important-1:src/app.py:2`", md_summary)
 
             # 2. Zero-finding clean run -> null in JSON, "not applicable" in Markdown.
-            zero_md = _make_valid_review(
-                verdict="APPROVE",
-                blocking=0,
-                findings_body="No issues found.\n",
-            )
-            zero_art, zero_parsed = eval_mod.normalize_review_artifact(
+            zero_art = eval_mod.normalize_review_artifact(
                 run_meta=meta,
                 run_context=ctx,
-                review_md=zero_md,
+                review_output=_make_valid_review_output(findings=[]),
                 repo_dir=repo_dir,
                 pr_diff="",
                 changed_files=["src/app.py"],
             )
             z_run_rep, z_comment_rep = eval_mod.evaluate_review_artifact(
                 artifact=zero_art,
-                parsed=zero_parsed,
                 judge_model=judge_double,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
@@ -1147,7 +1084,7 @@ class EvaluateReviewTests(unittest.TestCase):
             report_out = tmp_path / "eval-report.json"
             summary_out = tmp_path / "eval-summary.md"
 
-            raw_review = "Closing note before review.\n\n" + _make_valid_review()
+            raw_review = f"```json\n{_make_valid_review_output().model_dump_json()}\n```"
             events = [
                 {
                     "type": "step_start",
@@ -1174,7 +1111,7 @@ class EvaluateReviewTests(unittest.TestCase):
                         "state": {
                             "status": "completed",
                             "input": {
-                                "filePath": "/opt/skills/code-review/assets/review-template.md"
+                                "filePath": "/opt/skills/code-review/assets/review-schema.json"
                             },
                             "time": {"start": 20, "end": 30},
                         },
@@ -1223,7 +1160,7 @@ class EvaluateReviewTests(unittest.TestCase):
                         "--trace",
                         str(trace_file),
                         "--review-out",
-                        str(art_dir / "review.md"),
+                        str(art_dir / "review.json"),
                         "--meta-out",
                         str(art_dir / "run-meta.json"),
                     ]
@@ -1301,9 +1238,9 @@ class EvaluateReviewTests(unittest.TestCase):
             self.assertEqual(payload["judge_model"], eval_mod.FALLBACK_JUDGE_MODEL)
             self.assertEqual(payload["summary_metrics"]["verified_actionable_rate"], 1.0)
             self.assertEqual(payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
-            self.assertFalse(payload["run_evaluation"]["template_compliant"])
-            self.assertFalse(
-                payload["run_evaluation"]["assertions"]["no_leaked_preamble"]["value"]
+            self.assertNotIn("template_compliant", payload["run_evaluation"])
+            self.assertTrue(
+                payload["run_evaluation"]["assertions"]["schema_read"]["value"]
             )
             self.assertFalse(
                 payload["run_evaluation"]["assertions"]["no_tool_error_loops"]["value"]
@@ -1312,6 +1249,35 @@ class EvaluateReviewTests(unittest.TestCase):
             status_line = json.loads(stdout_buf.getvalue())
             self.assertEqual(status_line["finding_count"], 1)
 
+            # Invalid review.json still runs RunDataset with 0 findings.
+            (art_dir / "review.json").write_text("{broken json", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, env_with_key, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertLogs("evaluate_review", level="WARNING"),
+            ):
+                rc_fallback = eval_mod.main(
+                    [
+                        "--artifact-dir",
+                        str(art_dir),
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--diff-file",
+                        str(diff_file),
+                        "--changed-files",
+                        str(changed_file),
+                        "--report-out",
+                        str(report_out),
+                    ],
+                    judge_override=FunctionModel(_e2e_judge),
+                )
+            self.assertEqual(rc_fallback, 0)
+            fb_payload = json.loads(report_out.read_text(encoding="utf-8"))
+            self.assertEqual(fb_payload["verdict"], "UNKNOWN")
+            self.assertEqual(fb_payload["finding_evaluations"], [])
+            self.assertEqual(fb_payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
+            self.assertIsNone(fb_payload["summary_metrics"]["verified_actionable_rate"])
+
     def test_cli_rejects_invalid_run_meta_or_context_schema(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -1319,7 +1285,9 @@ class EvaluateReviewTests(unittest.TestCase):
         ):
             art_dir = Path(tmp) / "artifacts"
             art_dir.mkdir()
-            (art_dir / "review.md").write_text(_make_valid_review(), encoding="utf-8")
+            (art_dir / "review.json").write_text(
+                _make_valid_review_output().model_dump_json(), encoding="utf-8"
+            )
             (art_dir / "run-meta.json").write_text(
                 json.dumps({"unexpected": True}),
                 encoding="utf-8",

@@ -1,0 +1,158 @@
+{
+  "$defs": {
+    "FindingFix": {
+      "additionalProperties": false,
+      "description": "Structured remediation guidance for a single code-review finding.",
+      "properties": {
+        "instruction": {
+          "description": "Concise prose describing how to fix the finding.",
+          "minLength": 1,
+          "title": "Instruction",
+          "type": "string"
+        },
+        "code_snippet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional raw replacement or example code without Markdown code fences.",
+          "title": "Code Snippet"
+        },
+        "code_language": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_+.#-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional syntax-highlighting language identifier for code_snippet.",
+          "title": "Code Language"
+        }
+      },
+      "required": [
+        "instruction"
+      ],
+      "title": "FindingFix",
+      "type": "object"
+    },
+    "FindingSeverity": {
+      "description": "Canonical review finding severity tiers.",
+      "enum": [
+        "BLOCKING",
+        "IMPORTANT",
+        "SUGGESTION"
+      ],
+      "title": "FindingSeverity",
+      "type": "string"
+    },
+    "ReviewFindingItem": {
+      "additionalProperties": false,
+      "description": "Model-authored structured finding conforming to `assets/review-schema.json`.",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/FindingSeverity"
+        },
+        "file_path": {
+          "description": "Repository-relative file path for the finding.",
+          "minLength": 1,
+          "title": "File Path",
+          "type": "string"
+        },
+        "line_start": {
+          "description": "1-indexed starting line number in file_path.",
+          "minimum": 1,
+          "title": "Line Start",
+          "type": "integer"
+        },
+        "line_end": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional 1-indexed ending line number (>= line_start); defaults to line_start.",
+          "title": "Line End"
+        },
+        "title": {
+          "description": "Short issue title.",
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "what": {
+          "description": "Exact defect observed at the citation.",
+          "minLength": 1,
+          "title": "What",
+          "type": "string"
+        },
+        "why": {
+          "description": "Concrete impact or risk.",
+          "minLength": 1,
+          "title": "Why",
+          "type": "string"
+        },
+        "fix": {
+          "$ref": "#/$defs/FindingFix"
+        }
+      },
+      "required": [
+        "severity",
+        "file_path",
+        "line_start",
+        "title",
+        "what",
+        "why",
+        "fix"
+      ],
+      "title": "ReviewFindingItem",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Canonical semantic-only JSON output emitted by the `code-review` skill.",
+  "properties": {
+    "summary": {
+      "description": "Concise 2-4 sentence summary of changes, risk, and merge readiness.",
+      "minLength": 1,
+      "title": "Summary",
+      "type": "string"
+    },
+    "stacks": {
+      "description": "Detected technology stacks relevant to the reviewed diff.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Stacks",
+      "type": "array"
+    },
+    "findings": {
+      "description": "Discrete review findings; empty list when no issues are found.",
+      "items": {
+        "$ref": "#/$defs/ReviewFindingItem"
+      },
+      "title": "Findings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "summary",
+    "stacks",
+    "findings"
+  ],
+  "title": "ReviewOutput",
+  "type": "object"
+}

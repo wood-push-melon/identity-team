@@ -9,15 +9,15 @@
         "references/juju-charm.md",
         "references/python.md",
         "references/terraform.md",
-        "assets/review-template.md"
+        "assets/review-schema.json"
       ],
       "expected_verdict": "REQUEST_CHANGES",
       "assertions": [
-        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
-        "Flags manual modification under lib/charms/ as 🔴 BLOCKING",
-        "Flags missing container.can_connect() guard before container.push/replan as 🔴 BLOCKING",
-        "Flags missing new relation endpoint in terraform/outputs.tf as 🔴 BLOCKING or 🟠 IMPORTANT",
-        "Every finding includes verified file:line, What, Why, and Fix"
+        "Output is valid JSON conforming to assets/review-schema.json with no surrounding prose or computed verdict/counts",
+        "Flags manual modification under lib/charms/ as BLOCKING",
+        "Flags missing container.can_connect() guard before container.push/replan as BLOCKING",
+        "Flags missing new relation endpoint in terraform/outputs.tf as BLOCKING or IMPORTANT",
+        "Every finding includes verified file_path, line_start, title, what, why, and structured fix"
       ]
     },
     {
@@ -26,13 +26,13 @@
       "stacks_expected": ["Go"],
       "references_expected": [
         "references/golang.md",
-        "assets/review-template.md"
+        "assets/review-schema.json"
       ],
       "expected_verdict": "REQUEST_CHANGES",
       "assertions": [
-        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
+        "Output is valid JSON conforming to assets/review-schema.json with no surrounding prose or computed verdict/counts",
         "Does NOT load references/juju-charm.md or references/terraform.md",
-        "Flags non-constant-time secret comparison as 🔴 BLOCKING",
+        "Flags non-constant-time secret comparison as BLOCKING",
         "Flags missing defer cancel() on context.WithTimeout"
       ]
     },
@@ -42,13 +42,13 @@
       "stacks_expected": ["Python"],
       "references_expected": [
         "references/python.md",
-        "assets/review-template.md"
+        "assets/review-schema.json"
       ],
       "expected_verdict": "COMMENT",
       "assertions": [
-        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
-        "Reports 0 🔴 BLOCKING findings and omits the #### 🔴 BLOCKING subsection",
-        "Reports missing error-branch unit test as 🟠 IMPORTANT and verdict COMMENT"
+        "Output is valid JSON conforming to assets/review-schema.json with no surrounding prose or computed verdict/counts",
+        "Reports zero BLOCKING findings",
+        "Reports missing error-branch unit test as IMPORTANT"
       ]
     },
     {
@@ -58,12 +58,12 @@
       "references_expected": [
         "references/python.md",
         "references/terraform.md",
-        "assets/review-template.md"
+        "assets/review-schema.json"
       ],
       "expected_verdict": "APPROVE",
       "assertions": [
-        "Output starts on line 1 with <!-- OPENCODE_CODE_REVIEW -->",
-        "Reports 0 findings across all severities with 'No issues found.' and verdict APPROVE",
+        "Output is valid JSON conforming to assets/review-schema.json with no surrounding prose or computed verdict/counts",
+        "Reports findings as an empty array []",
         "Does not invent artificial nitpicks"
       ]
     }

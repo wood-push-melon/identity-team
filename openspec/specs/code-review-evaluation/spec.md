@@ -6,20 +6,20 @@ Evaluates completed automated pull-request code review runs after trace extracti
 
 ## Requirements
 
-### Requirement: Normalize post-trace review artifacts and extract discrete findings
-The evaluation system SHALL ingest extracted trace metadata, run provenance, raw review Markdown, repository checkout state, and pull-request diff inputs into a normalized evaluation artifact containing run-level metadata and zero or more discrete findings. Finding extraction MUST isolate nested fenced code blocks within finding bodies so embedded headings or numbered lines do not split or corrupt findings.
+### Requirement: Normalize structured review artifacts for evaluation
+The evaluation system SHALL ingest `run-meta.json`, `run-context.json`, structured `review.json`, repository state, and pull-request diffs directly into a normalized evaluation artifact with computed verdict, severity counts, and discrete findings without parsing Markdown. Invalid or empty `review.json` MUST fall back to zero findings without aborting run-level evaluation.
 
-#### Scenario: Extract multiple findings with fenced code blocks
-- **WHEN** raw review Markdown contains numbered findings under severity subsections (`🔴 BLOCKING`, `🟠 IMPORTANT`, `🟡 SUGGESTION`) whose fix blocks include fenced code snippets containing `#` headings and numbered lines
-- **THEN** the system extracts each finding with its severity, file path, line range, title, and `What`/`Why`/`Fix` content intact without splitting on fenced content
+#### Scenario: Load structured findings directly from JSON
+- **WHEN** `review.json` contains valid findings across severities (`BLOCKING`, `IMPORTANT`, `SUGGESTION`) whose structured `fix` objects include multi-line `code_snippet` blocks with `#` comments or numbered lines
+- **THEN** the system normalizes each finding directly from `review.json` with deterministic `finding_id`, severity, file path, line span, title, `what`, `why`, and formatted remediation intact without invoking any Markdown parser
 
-#### Scenario: Clean review with zero findings
-- **WHEN** raw review Markdown states `No issues found.` under `### Findings`
-- **THEN** the system produces an empty findings list and marks the template as structurally parseable
+#### Scenario: Clean structured review with zero findings
+- **WHEN** `review.json` validates cleanly with `"findings": []`
+- **THEN** the system produces an empty findings list and computes verdict `APPROVE` with zero counts across all severities
 
-#### Scenario: Malformed review Markdown
-- **WHEN** raw review Markdown omits required structural sections or fails finding block parsing
-- **THEN** the system records `template_parseable` as `false` and produces zero findings without aborting run-level trace evaluation
+#### Scenario: Invalid or empty review JSON preserves run-level trace evaluation
+- **WHEN** `review.json` is empty or fails structured schema validation after an aborted or malformed agent run
+- **THEN** the system records `0` findings (`verdict = "UNKNOWN"`) and still executes run-level trajectory and progressive-disclosure evaluation over `run-meta.json`
 
 ### Requirement: Assemble bounded evidence per extracted finding
 For each extracted finding with a valid repository file citation, the system SHALL assemble bounded evaluation context consisting of the surrounding target file window at `HEAD` and the corresponding file diff hunk, rather than passing the entire repository or unbounded full pull-request diff to per-finding evaluation.
@@ -29,26 +29,26 @@ For each extracted finding with a valid repository file citation, the system SHA
 - **THEN** the assembled finding context contains a bounded line-numbered window around line `45` of `src/charm.py` and only the matching diff hunk for `src/charm.py`
 
 ### Requirement: Evaluate skill activation and progressive-disclosure reference selection
-The system SHALL deterministically evaluate completed trace tool calls to verify that the agent invoked the `code-review` skill, read the review output template, and loaded stack-specific reference checklists matching the pull request's changed file paths and repository layout. The system MUST emit boolean assertions `expected_refs_loaded` and `no_irrelevant_refs` plus the `progressive_disclosure_f1` harmonic-mean score (`0.0` to `1.0`).
+The system SHALL deterministically evaluate completed trace tool calls to verify `code-review` skill invocation (`skill_loaded`), canonical schema inspection (`schema_read` on `assets/review-schema.json`), and stack reference selection (`expected_refs_loaded`, `no_irrelevant_refs`, and `progressive_disclosure_f1` from `0.0` to `1.0`).
 
 #### Scenario: Exact stack reference match
-- **WHEN** changed files touch `charmcraft.yaml` and `src/charm.py` in a charm repository and completed trace reads include `references/juju-charm.md` and `references/python.md` with no other stack references
-- **THEN** `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
+- **WHEN** changed files touch `charmcraft.yaml` and `src/charm.py` in a charm repository and completed trace reads include `assets/review-schema.json`, `references/juju-charm.md`, and `references/python.md` with no other stack references
+- **THEN** `schema_read` is `true`, `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
 
 #### Scenario: Missing or extra stack references
 - **WHEN** expected references are `references/juju-charm.md` and `references/python.md` but completed trace reads include only `references/python.md`
 - **THEN** `expected_refs_loaded` is `false`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `0.6667`
 
 #### Scenario: Cross-cutting change requiring zero stack references
-- **WHEN** changed files match no stack-specific reference rules and the agent loads zero stack reference files
-- **THEN** `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
+- **WHEN** changed files match no stack-specific reference rules and the agent reads `assets/review-schema.json` with zero stack reference files
+- **THEN** `schema_read` is `true`, `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
 
-### Requirement: Evaluate review template compliance and trace execution health
-The system SHALL deterministically verify structural compliance of raw review Markdown—including absence of leaked preamble, presence of required sections, consistency between summary table counts and extracted findings, and alignment between finding severities and review verdict—and SHALL verify trace execution health (`clean_exit` and `no_tool_error_loops`) while recording token, step, tool-call, and cost metrics.
+### Requirement: Evaluate trace execution health and telemetry
+The system SHALL deterministically verify trace execution health (`clean_exit` and `no_tool_error_loops`) over completed run metadata while recording token, step, tool-call, and cost metrics.
 
-#### Scenario: Summary table count or verdict mismatch
-- **WHEN** the `Findings Summary` table reports `0` blocking findings or verdict `APPROVE` while one `BLOCKING` finding is extracted
-- **THEN** `counts_match_findings` or `verdict_matches_severity` evaluates to `false` with an explanatory reason
+#### Scenario: Clean agent execution with zero trace errors or loops
+- **WHEN** the review run exits with code `0`, zero trace errors, zero sandbox policy denials, and no repeated failing tool loops
+- **THEN** `clean_exit` and `no_tool_error_loops` both evaluate to `true` and run telemetry metrics (`step_count`, `tool_call_count`, `cost_usd`, `total_tokens`) are recorded
 
 #### Scenario: Repeated tool error loop or policy denial detected
 - **WHEN** trace metadata contains consecutive repeated failing tool invocations or sandbox policy denials
