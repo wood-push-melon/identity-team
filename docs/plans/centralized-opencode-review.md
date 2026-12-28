@@ -298,11 +298,13 @@ Exact configuration schema (validated against `https://opencode.ai/config.json`)
     { "action": "provider.use", "resource": "*", "effect": "deny" },
     { "action": "provider.use", "resource": "openrouter", "effect": "allow" },
 
-    // 2. Disable MCP servers, plugins, web search, and remote pairing
+    // 2. Disable MCP servers, plugins, web search, and external integrations (allow openrouter)
     { "action": "mcp.use", "resource": "*", "effect": "deny" },
     { "action": "plugin.use", "resource": "*", "effect": "deny" },
     { "action": "websearch.use", "resource": "*", "effect": "deny" },
-    { "action": "experimental.server.pair", "resource": "*", "effect": "deny" },
+    { "action": "integration.connect", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "openrouter", "effect": "allow" },
 
     // 3. Skill allowlist: only the centralized code-review skill
     { "action": "skill.use", "resource": "*", "effect": "deny" },
@@ -535,7 +537,7 @@ Replaces the current `.github/workflows/opencode-review.yaml` in participating r
      - `token: ${{ secrets.REVIEW_TARGET_PAT }}`
      - `fetch-depth: 0`
      - `persist-credentials: false` (target repo code & git commands never receive `REVIEW_TARGET_PAT`).
-     - Fetch base ref explicitly: `git -C target fetch --no-tags --depth=0 origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"` (with temporary auth header via `GIT_CONFIG_COUNT`/`http.extraheader` only if private, unset immediately after fetch).
+     - Fetch base ref explicitly: `git -C target fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"` (with temporary auth header via `GIT_CONFIG_COUNT`/`http.extraheader` only if private, unset immediately after fetch).
   5. **Install OpenCode v2 CLI**:
      - `npm install --global @opencode/cli@<pinned-v2-version>` (pin exact semver, e.g., latest verified 2.x release at implementation time, managed via Renovate).
      - Record `opencode --version` to `GITHUB_ENV`.
@@ -575,6 +577,13 @@ Replaces the current `.github/workflows/opencode-review.yaml` in participating r
        - Extracts the final assistant markdown response → `$RUNNER_TEMP/review-artifacts/review.md`.
        - Computes `run-meta.json`: `target_repo`, `pr_number`, `base_sha`, `head_sha`, `model`, `opencode_version`, `skill_version` (from `SKILL.md` frontmatter), `agent_sha256` (hash of `code-reviewer.md`), `session_id`, `skill_loaded` (bool: whether `skill` tool was called with `code-review`), `tool_calls` (ordered list of `{tool, args_summary, status, duration_ms}`), `step_count`, `tokens` (`input`, `output`, `reasoning`, `cache_read`), `cost_usd`, `verdict`, `finding_counts` (`blocking`, `important`, `suggestion`), `exit_code`, `timestamp_utc`.
        - Validates `review.md` starts with `<!-- OPENCODE_CODE_REVIEW -->` (prepends it if missing as a defensive fallback for comment replacement, while recording `template_compliant: false` in `run-meta.json` for skill quality tracking).
+     - **Role of `trace.jsonl` vs. `session.json`**:
+
+       | File | Source | Role in Extraction & Evaluation |
+       | --- | --- | --- |
+       | `trace.jsonl` | `opencode run --format json` (live NDJSON stdout) | **Primary source.** Always parsed first for `session_id`, `step_count`, per-step `tokens`/`cost`, `tool_calls` (`duration_ms`, `skill_loaded`, `references_read`), `error` events (e.g. `provider.no-route`), and `final_text`. Available even if DB export fails. Unredacted. |
+       | `session.json` | `opencode session export <id> --standalone --sanitize` (SQLite DB) | **Backfill-only fallback + portable archive.** Never overwrites values already extracted from `trace.jsonl`; only fills empty/zero `session_id`, `cost_usd`, `tokens`, or `final_text` (skipping `[redacted:...]` parts) if the live stream was incomplete. Preserves redacted full history (including `reasoning` and tool outputs) for offline evals or `opencode session import`. |
+
   9. **Upload Observability Artifact** (`if: always()`, `actions/upload-artifact` pinned by SHA):
      - Name: `opencode-review-${{ steps.meta.outputs.repo_slug }}-pr${{ steps.meta.outputs.pr_number }}-${{ github.run_id }}`
      - Retention: `90` days

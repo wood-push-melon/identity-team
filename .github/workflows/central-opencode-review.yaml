@@ -23,6 +23,11 @@ on:
         required: false
         default: ""
         type: string
+      run_eval:
+        description: "Run Pydantic Evals post-review grading after trace extraction"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: opencode-review-${{ github.event.client_payload.repo || inputs.repo }}-pr-${{ github.event.client_payload.pr_number || inputs.pr_number }}
@@ -30,6 +35,8 @@ concurrency:
 
 env:
   DEFAULT_MODEL: "openrouter/deepseek/deepseek-v4-flash"
+  DEFAULT_EVAL_JUDGE_MODEL: "openrouter:anthropic/claude-sonnet-4.6"
+  DEFAULT_EVAL_FALLBACK_JUDGE_MODEL: "openrouter:google/gemini-2.5-pro"
   ALLOWED_REPO_OWNERS: "wood-push-melon|canonical"
   OPENCODE_CLI_VERSION: "2.6.6"
 
@@ -275,17 +282,70 @@ jobs:
           echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
           exit "$EXIT_CODE"
 
-      - name: Extract Review, Export Sanitized Session & Build Metadata
+      - name: Write Run Context
         if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
-        id: extract
+        id: context
         env:
-          OPENCODE_DB: ${{ runner.temp }}/opencode.db
           TARGET_REPO: ${{ steps.meta.outputs.target_repo }}
           PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           MODEL: ${{ steps.meta.outputs.model }}
           RUN_EXIT_CODE: ${{ steps.run_review.outputs.exit_code || '1' }}
+        run: |
+          set -euo pipefail
+
+          SKILL_VERSION="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          path = Path("/opt/opencode-central/skills/code-review/SKILL.md")
+          text = path.read_text(encoding="utf-8") if path.is_file() else ""
+          end = text.find("\n---", 3) if text.startswith("---") else -1
+          fm = text[3:end] if end != -1 else text
+          match = re.search(r'^\s*version:\s*["\']?([^"\'\n]+)["\']?\s*$', fm, re.MULTILINE)
+          print(match.group(1).strip() if match else "unknown")
+          PY
+          )"
+          jq -n \
+            --arg target_repo "$TARGET_REPO" \
+            --argjson pr_number "$PR_NUMBER" \
+            --arg base_sha "$BASE_SHA" \
+            --arg head_sha "$HEAD_SHA" \
+            --arg model "$MODEL" \
+            --arg agent_name "opencode" \
+            --arg agent_version "${OPENCODE_VERSION:-unknown}" \
+            --arg skill_version "$SKILL_VERSION" \
+            --argjson exit_code "$RUN_EXIT_CODE" \
+            '{
+              target_repo: $target_repo,
+              pr_number: $pr_number,
+              base_sha: $base_sha,
+              head_sha: $head_sha,
+              model: $model,
+              agent_name: $agent_name,
+              agent_version: $agent_version,
+              skill_version: $skill_version,
+              exit_code: $exit_code
+            }' > "$RUNNER_TEMP/review-artifacts/run-context.json"
+
+          {
+            printf '### OpenCode v2 Centralized Code Review Run\n\n'
+            # shellcheck disable=SC2016 # backticks are literal Markdown, not command substitution
+            printf '**Target PR:** `%s#%s` (`%s`) · **Model:** `%s` · **Agent:** `opencode@%s` · **Skill:** `%s` · **Exit Code:** `%s`\n\n' \
+              "$TARGET_REPO" "$PR_NUMBER" "${HEAD_SHA:0:7}" "$MODEL" "${OPENCODE_VERSION:-unknown}" "$SKILL_VERSION" "$RUN_EXIT_CODE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set Up uv
+        if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Extract Review & Export Sanitized Session
+        if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
+        id: extract
+        env:
+          OPENCODE_DB: ${{ runner.temp }}/opencode.db
         run: |
           set -euo pipefail
 
@@ -298,24 +358,42 @@ jobs:
             )
           fi
 
-          python3 _central/scripts/extract-review-trace.py \
+          uv run _central/scripts/extract-review-trace.py \
             --trace "$RUNNER_TEMP/review-artifacts/trace.jsonl" \
             --session-json "$RUNNER_TEMP/review-artifacts/session.json" \
             --review-out "$RUNNER_TEMP/review-artifacts/review.md" \
             --meta-out "$RUNNER_TEMP/review-artifacts/run-meta.json" \
-            --summary-out "$RUNNER_TEMP/review-artifacts/step-summary.md" \
-            --github-output "$GITHUB_OUTPUT" \
-            --target-repo "$TARGET_REPO" \
-            --pr-number "$PR_NUMBER" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --model "$MODEL" \
-            --opencode-version "${OPENCODE_VERSION:-unknown}" \
-            --skill-md /opt/opencode-central/skills/code-review/SKILL.md \
-            --agent-md /etc/opencode/agents/code-reviewer.md \
-            --exit-code "$RUN_EXIT_CODE"
+            --summary-out "$RUNNER_TEMP/review-artifacts/step-summary.md"
 
           cat "$RUNNER_TEMP/review-artifacts/step-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Evaluate Code Review Result (Pydantic Evals)
+        if: always() && steps.pr.outputs.state == 'open' && steps.extract.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.run_eval)
+        id: eval_review
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_CI_KEY }}
+          EVAL_JUDGE_MODEL: ${{ env.DEFAULT_EVAL_JUDGE_MODEL }}
+          EVAL_FALLBACK_JUDGE_MODEL: ${{ env.DEFAULT_EVAL_FALLBACK_JUDGE_MODEL }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+
+          git -C target diff --name-only "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/changed-files.txt"
+          git -C target diff "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/pr.diff"
+
+          uv run _central/scripts/evaluate-review.py \
+            --artifact-dir "$RUNNER_TEMP/review-artifacts" \
+            --repo-dir target \
+            --diff-file "$RUNNER_TEMP/pr.diff" \
+            --changed-files "$RUNNER_TEMP/changed-files.txt" \
+            --report-out "$RUNNER_TEMP/review-artifacts/eval-report.json" \
+            --summary-out "$RUNNER_TEMP/review-artifacts/eval-summary.md"
+
+          if [[ -s "$RUNNER_TEMP/review-artifacts/eval-summary.md" ]]; then
+            cat "$RUNNER_TEMP/review-artifacts/eval-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload Trace & Review Evaluation Artifacts
         if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
@@ -326,7 +404,10 @@ jobs:
             ${{ runner.temp }}/review-artifacts/trace.jsonl
             ${{ runner.temp }}/review-artifacts/session.json
             ${{ runner.temp }}/review-artifacts/run-meta.json
+            ${{ runner.temp }}/review-artifacts/run-context.json
             ${{ runner.temp }}/review-artifacts/review.md
+            ${{ runner.temp }}/review-artifacts/eval-report.json
+            ${{ runner.temp }}/review-artifacts/eval-summary.md
             ${{ runner.temp }}/review-artifacts/stderr.log
           retention-days: 90
           if-no-files-found: warn
@@ -339,18 +420,24 @@ jobs:
           PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           MODEL: ${{ steps.meta.outputs.model }}
-          HAS_OUTPUT: ${{ steps.extract.outputs.has_review_output }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
 
-          if [[ "$HAS_OUTPUT" != "true" ]]; then
+          if [[ ! -s "$RUNNER_TEMP/review-artifacts/review.md" ]]; then
             echo "::error::OpenCode exited 0 but produced an empty review output."
             exit 1
           fi
 
           SHORT_SHA="${HEAD_SHA:0:7}"
-          cp "$RUNNER_TEMP/review-artifacts/review.md" "$RUNNER_TEMP/comment-body.md"
+          if grep -qF '<!-- OPENCODE_CODE_REVIEW -->' "$RUNNER_TEMP/review-artifacts/review.md"; then
+            cp "$RUNNER_TEMP/review-artifacts/review.md" "$RUNNER_TEMP/comment-body.md"
+          else
+            {
+              printf '<!-- OPENCODE_CODE_REVIEW -->\n'
+              cat "$RUNNER_TEMP/review-artifacts/review.md"
+            } > "$RUNNER_TEMP/comment-body.md"
+          fi
           # shellcheck disable=SC2016 # backticks are literal Markdown, not command substitution
           printf '\n---\n<sub>Reviewed commit `%s` with `%s` · [Trace & Run Logs](%s)</sub>\n' \
             "$SHORT_SHA" "$MODEL" "$RUN_URL" >> "$RUNNER_TEMP/comment-body.md"
