@@ -13,7 +13,7 @@ mixed-language projects).
 - `.github/opencode/ci-config.jsonc` — Managed Linux system config installed to
   `/etc/opencode/opencode.jsonc` in CI (highest policy precedence).
 - `.github/opencode/agents/code-reviewer.md` — Dedicated read-only OpenCode v2
-  primary agent (`steps: 25`) installed to `/etc/opencode/agents/code-reviewer.md`
+  primary agent (`steps: 40`) installed to `/etc/opencode/agents/code-reviewer.md`
   in CI and reusable locally.
 - `.github/workflows/central-opencode-review.yaml` — Central workflow triggered
   by `repository_dispatch` (`opencode-code-review`) or manual `workflow_dispatch`;

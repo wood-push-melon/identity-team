@@ -79,6 +79,11 @@ checklist:
 | Diff touches `*.go`, `go.mod`, or `go.sum` | `references/golang.md` |
 | Diff touches `*.tf`, `*.tfvars`, `terraform/**`, or `.terraform-docs.yaml` | `references/terraform.md` |
 
+Check every path listed in `git diff --stat` against the table above before
+reading source files—even a single-file change (for example,
+`terraform/outputs.tf` alone) requires loading `references/terraform.md` in
+addition to the charm and Python checklists.
+
 **Repository-local conventions (`AGENTS.md`)**:
 
 - Do **not** assume or probe hardcoded secondary filenames that may not exist
