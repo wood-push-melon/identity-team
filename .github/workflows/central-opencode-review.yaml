@@ -192,8 +192,8 @@ jobs:
 
           rm -rf target/.git/hooks
           git -C target config --local core.hooksPath /dev/null
-          git -C target config --local diff.external ""
-          git config --global diff.external ""
+          git -C target config --local --unset-all diff.external || true
+          git config --global --unset-all diff.external || true
 
       - name: Set Up Node.js
         if: steps.pr.outputs.state == 'open'
@@ -258,7 +258,6 @@ jobs:
           GIT_PAGER: cat
           GIT_TERMINAL_PROMPT: "0"
           GIT_CONFIG_NOSYSTEM: "1"
-          GIT_EXTERNAL_DIFF: ""
         run: |
           PROMPT="Review pull request #${PR_NUMBER} in ${TARGET_REPO}, comparing base ref origin/${BASE_REF} (${BASE_SHA}) against HEAD (${HEAD_SHA})."
           FOCUS_NOTE="$(cat "$RUNNER_TEMP/focus_note.txt" 2>/dev/null || true)"
@@ -381,7 +380,7 @@ jobs:
           set -euo pipefail
 
           git -C target diff --name-only "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/changed-files.txt"
-          git -C target diff "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/pr.diff"
+          git -C target diff --no-ext-diff "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/pr.diff"
 
           uv run _central/scripts/evaluate-review.py \
             --artifact-dir "$RUNNER_TEMP/review-artifacts" \
