@@ -53,7 +53,6 @@ from review_models import (
 
 REPORT_SCHEMA_VERSION = "2.0"
 DEFAULT_JUDGE_MODEL = "openrouter:anthropic/claude-sonnet-4.6"
-FALLBACK_JUDGE_MODEL = "openrouter:google/gemini-2.5-pro"
 RUN_DATASET_NAME = "code-review-run-eval"
 COMMENT_DATASET_NAME = "code-review-finding-eval"
 EXPERIMENT_NAME = "code-review-post-eval"
@@ -99,7 +98,7 @@ Example:
 
 Exit codes:
   0  Evaluation completed
-  1  Missing OPENROUTER_API_KEY, invalid judge family, or unreadable/invalid artifact files
+  1  Missing OPENROUTER_API_KEY or unreadable/invalid artifact files
   2  Invalid command-line arguments
 """
 
@@ -174,14 +173,7 @@ def main(
         logger.error("Failed to load review artifacts from %s: %s", args.artifact_dir, err)
         return 1
 
-    try:
-        judge_model = resolve_judge_model(
-            review_model=run_context.model,
-            explicit_judge_model=args.judge_model,
-        )
-    except JudgeConfigError as err:
-        logger.error("%s", err)
-        return 1
+    judge_model = resolve_judge_model(args.judge_model)
 
     changed_files = _load_changed_files(args.changed_files)
     pr_diff = _load_pr_diff(args.diff_file)
@@ -274,9 +266,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--judge-model",
         default=None,
         help=(
-            "Explicit cross-family OpenRouter judge model override "
-            f"(default: $EVAL_JUDGE_MODEL or {DEFAULT_JUDGE_MODEL}; "
-            f"auto-fallback: {FALLBACK_JUDGE_MODEL})"
+            "OpenRouter judge model override "
+            f"(default: $EVAL_JUDGE_MODEL or {DEFAULT_JUDGE_MODEL})"
         ),
     )
     parser.add_argument(
@@ -581,7 +572,7 @@ def _load_pr_diff(path: Path | None) -> str:
 
 
 class JudgeConfigError(ValueError):
-    """Raised when judge credentials are missing or model-family constraints fail."""
+    """Raised when required judge credentials are missing."""
 
 
 def require_openrouter_api_key(env: Mapping[str, str] | None = None) -> str:
@@ -603,75 +594,14 @@ def _normalize_judge_model(model_name: str) -> str:
     return stripped
 
 
-def extract_model_family(model_name: str) -> str | None:
-    """Extract normalized provider family (`anthropic`, `google`, `openai`, etc.) from a model slug."""
-    cleaned = model_name.strip().lower()
-    if not cleaned or cleaned == "unknown":
-        return None
-
-    for prefix in ("openrouter:", "openrouter/"):
-        if cleaned.startswith(prefix):
-            rest = cleaned.removeprefix(prefix)
-            family, sep, _ = rest.partition("/")
-            return family.strip() if sep and family.strip() else None
-
-    if ":" in cleaned:
-        family, _, _ = cleaned.partition(":")
-        return family.strip() or None
-
-    if "/" in cleaned:
-        family, _, _ = cleaned.partition("/")
-        return family.strip() or None
-
-    return None
-
-
-def resolve_judge_model(
-    *,
-    review_model: str,
-    explicit_judge_model: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> str:
-    """Select and validate a cross-family OpenRouter judge model distinct from `review_model`."""
-    source = os.environ if env is None else env
-    review_family = extract_model_family(review_model)
-
-    if explicit_judge_model is not None and explicit_judge_model.strip():
-        normalized = _normalize_judge_model(explicit_judge_model)
-        judge_family = extract_model_family(normalized)
-        if not judge_family:
-            raise JudgeConfigError(
-                f"Cannot determine provider family from --judge-model `{explicit_judge_model}`."
-            )
-        if review_family and judge_family == review_family:
-            raise JudgeConfigError(
-                f"Explicit --judge-model `{normalized}` shares provider family "
-                f"`{review_family}` with review model `{review_model}`."
-            )
-        return normalized
-
-    configured_default = _normalize_judge_model(
-        source.get("EVAL_JUDGE_MODEL", "").strip() or DEFAULT_JUDGE_MODEL
+def resolve_judge_model(explicit_judge_model: str | None = None) -> str:
+    """Resolve judge model: `--judge-model` > `$EVAL_JUDGE_MODEL` > `DEFAULT_JUDGE_MODEL`."""
+    raw = (
+        (explicit_judge_model or "").strip()
+        or os.environ.get("EVAL_JUDGE_MODEL", "").strip()
+        or DEFAULT_JUDGE_MODEL
     )
-    default_family = extract_model_family(configured_default)
-    if not default_family:
-        raise JudgeConfigError(
-            f"Cannot determine provider family from default judge `{configured_default}`."
-        )
-
-    if review_family and default_family == review_family:
-        fallback = _normalize_judge_model(
-            source.get("EVAL_FALLBACK_JUDGE_MODEL", "").strip() or FALLBACK_JUDGE_MODEL
-        )
-        fallback_family = extract_model_family(fallback)
-        if not fallback_family or fallback_family == review_family:
-            raise JudgeConfigError(
-                f"Fallback judge `{fallback}` does not provide a distinct family "
-                f"from review model `{review_model}` (`{review_family}`)."
-            )
-        return fallback
-
-    return configured_default
+    return _normalize_judge_model(raw)
 
 
 # --- RunDataset Deterministic Evaluators ---
@@ -866,7 +796,7 @@ def record_run_telemetry(
 class FindingQualityEvaluator(
     Evaluator[FindingEvalInput, ReviewFinding, FindingEvalMetadata]
 ):
-    """Short-circuit on `target_exists`, then run a single cross-family adversarial judge call."""
+    """Short-circuit on `target_exists`, then run a single adversarial judge call."""
 
     judge_model: Any
     _agent: Agent[None, FindingVerdict] | None = field(

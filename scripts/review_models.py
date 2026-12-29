@@ -303,7 +303,7 @@ class FindingEvidence(BaseModel):
 
 
 class FindingVerdict(BaseModel):
-    """Structured output schema returned by the cross-family adversarial judge."""
+    """Structured output schema returned by the adversarial judge."""
 
     model_config = ConfigDict(extra="forbid")
 

@@ -61,8 +61,8 @@ Before invoking any large language model (LLM) judge for an extracted finding, t
 - **WHEN** a finding cites a nonexistent repository file, a `../` traversal path outside the repository root, or a line number exceeding the file's total lines
 - **THEN** `target_exists`, `is_actionable_defect`, and `survives_disproof` all evaluate to `false` with diagnostic reasons and zero LLM judge calls are made for that finding
 
-### Requirement: Judge grounded findings via cross-family adversarial disproof
-For every finding that passes `target_exists`, the system SHALL execute a single structured large language model (LLM) judge call using a model family distinct from the review agent's model family. The judge MUST attempt to falsify the finding against the bounded file window and diff hunk before producing boolean verdicts and reasons for `is_actionable_defect` and `survives_disproof`. On `0`-finding reviews, per-finding judging MUST be skipped.
+### Requirement: Judge grounded findings via adversarial disproof
+For every finding that passes `target_exists`, the system SHALL execute a single structured large language model (LLM) judge call using the configured judge model. The judge MUST attempt to falsify the finding against the bounded file window and diff hunk before producing boolean verdicts and reasons for `is_actionable_defect` and `survives_disproof`. On `0`-finding reviews, per-finding judging MUST be skipped.
 
 #### Scenario: Concrete defect survives adversarial disproof
 - **WHEN** a finding identifies an unguarded runtime failure supported by the target file window and diff hunk and the judge's falsification attempt cannot disprove it
@@ -80,16 +80,20 @@ For every finding that passes `target_exists`, the system SHALL execute a single
 - **WHEN** a review run yields `0` extracted findings
 - **THEN** per-finding evaluation is skipped completely and zero LLM judge calls are executed
 
-### Requirement: Enforce cross-family judge selection and required credential invariant
-The evaluation runner SHALL require the `OPENROUTER_API_KEY` environment variable (application programming interface key) to be present and MUST select or validate a judge model from a different provider family than the review model recorded in run provenance so the reviewer model never grades its own output.
+### Requirement: Configure judge model and enforce required credential invariant
+The evaluation runner SHALL require the `OPENROUTER_API_KEY` environment variable (application programming interface key) to be present and SHALL resolve the judge model using deterministic precedence: explicit `--judge-model` CLI option, then `EVAL_JUDGE_MODEL` environment variable, then `DEFAULT_JUDGE_MODEL` (`openrouter:anthropic/claude-sonnet-4.6`), normalizing `openrouter/` prefixes to `openrouter:`. Same-family judge and review models SHALL be accepted without error or automatic fallback.
 
 #### Scenario: Missing OpenRouter credential fails fast
 - **WHEN** the evaluation runner starts without `OPENROUTER_API_KEY` set in the environment
 - **THEN** it exits non-zero with an explicit configuration error rather than silently skipping judge evaluation
 
-#### Scenario: Automatic fallback when reviewer matches default judge family
-- **WHEN** the review model belongs to the same provider family as the default judge model and no explicit cross-family override is supplied
-- **THEN** the runner automatically selects a configured fallback judge model from a distinct provider family (or fails validation if an explicit override matches the reviewer's provider family)
+#### Scenario: Judge model precedence selects CLI flag over environment and default
+- **WHEN** both `--judge-model` and `EVAL_JUDGE_MODEL` are supplied (including values matching the reviewer's provider family or prefixed with `openrouter/`)
+- **THEN** the runner selects the `--judge-model` value with any leading `openrouter/` normalized to `openrouter:`
+
+#### Scenario: Judge model falls back from environment variable to default
+- **WHEN** `--judge-model` is omitted and `EVAL_JUDGE_MODEL` is set, or both are omitted or blank
+- **THEN** the runner selects `EVAL_JUDGE_MODEL` when non-blank and otherwise selects `DEFAULT_JUDGE_MODEL`
 
 ### Requirement: Emit quality scorecards, structured reports, and non-blocking workflow summaries
 The system SHALL compute run-level summary quality metrics—`verified_actionable_rate`, `false_positive_rate`, `nitpick_rate` (each `null` when finding count is `0`), and `progressive_disclosure_f1`—and SHALL write both a Markdown scorecard and a JavaScript Object Notation (JSON) report containing pull-request, commit, and finding correlation metadata. In continuous integration (CI), evaluation MUST execute after trace extraction without blocking review comment publication.

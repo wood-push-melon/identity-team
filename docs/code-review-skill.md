@@ -39,7 +39,7 @@ mixed-language projects).
 - `scripts/evaluate-review.py` — PEP 723 (`uv run`) two-dataset Pydantic Evals
   post-trace evaluator (direct `review.json` ingestion with zero Markdown
   parsing, deterministic `RunDataset` trajectory/reference checks, and
-  short-circuited cross-family adversarial `CommentDataset` judge).
+  short-circuited adversarial `CommentDataset` judge).
 - `evals/code-review/` — Trigger-optimization query set (`trigger-queries.json`)
   and seeded multi-stack evaluation rubric (`review-cases.json`).
 
@@ -212,18 +212,17 @@ Every centralized CI run uploads a 90-day artifact named
 2. **`CommentDataset` (`N Cases`, 1 per structured finding from `review.json`; skipped when `N = 0`)**:
    Verifies `target_exists` (`--repo-dir` file existence, path-traversal safety,
    and line bounds) first—short-circuiting immediately at `$0` LLM cost on
-   failure—then runs a single structured cross-family judge call (`pydantic-ai`
-   via OpenRouter) that performs an explicit `disproof_attempt` against a
+   failure—then runs a single structured judge call (`pydantic-ai` via
+   OpenRouter) that performs an explicit `disproof_attempt` against a
    `±30`-line file window and per-file diff hunk before scoring
    `is_actionable_defect` and `survives_disproof`.
 
 ### Replaying & Grading Artifacts Locally
 
-`OPENROUTER_API_KEY` is required. The evaluator enforces cross-family judging so
-the review model never grades its own output (defaulting to
-`EVAL_JUDGE_MODEL` = `openrouter:anthropic/claude-sonnet-4.6` and automatically
-falling back to `EVAL_FALLBACK_JUDGE_MODEL` = `openrouter:google/gemini-2.5-pro`
-when the review itself used an `anthropic` model):
+`OPENROUTER_API_KEY` is required. Judge model selection uses simple precedence:
+`--judge-model` > `EVAL_JUDGE_MODEL` > `DEFAULT_JUDGE_MODEL`
+(`openrouter:anthropic/claude-sonnet-4.6`). Same-family review and judge models
+are accepted (any legacy `EVAL_FALLBACK_JUDGE_MODEL` variable is ignored):
 
 ```bash
 # Render human-readable PR comment Markdown from review.json
@@ -234,7 +233,6 @@ uv run scripts/render-review-comment.py \
 # Evaluate trace facts + structured findings
 export OPENROUTER_API_KEY="sk-or-..."  # required
 export EVAL_JUDGE_MODEL="openrouter:anthropic/claude-sonnet-4.6"  # optional default
-export EVAL_FALLBACK_JUDGE_MODEL="openrouter:google/gemini-2.5-pro"  # optional fallback
 
 uv run scripts/evaluate-review.py \
   --artifact-dir ./opencode-review-artifacts \
@@ -246,7 +244,6 @@ uv run scripts/evaluate-review.py \
   --verbose
 ```
 
-Pass `--judge-model <provider/model>` to explicitly override the judge model
-(`openrouter/` prefixes are normalized automatically to `openrouter:`). Passing
-an explicit `--judge-model` from the same provider family as `run-context.json`'s
-`model` exits non-zero.
+Pass `--judge-model <provider/model>` to explicitly override `EVAL_JUDGE_MODEL`
+and the built-in default (`openrouter/` prefixes are normalized automatically
+to `openrouter:`).

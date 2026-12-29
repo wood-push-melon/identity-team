@@ -644,7 +644,7 @@ class EvaluateReviewTests(unittest.TestCase):
         self.assertFalse(repeat_res["no_tool_error_loops"].value)
         self.assertIn("repeated identical failing tool call", repeat_res["no_tool_error_loops"].reason)
 
-    def test_required_api_key_and_cross_family_judge_routing(self) -> None:
+    def test_required_api_key_and_judge_model_precedence(self) -> None:
         with self.assertRaises(eval_mod.JudgeConfigError):
             eval_mod.require_openrouter_api_key({})
         with self.assertRaises(eval_mod.JudgeConfigError):
@@ -654,45 +654,34 @@ class EvaluateReviewTests(unittest.TestCase):
             "sk-or-test",
         )
 
-        # Distinct family uses configured default judge.
-        selected_default = eval_mod.resolve_judge_model(
-            review_model="openrouter/deepseek/deepseek-v4-flash",
-            env={},
-        )
-        self.assertEqual(selected_default, eval_mod.DEFAULT_JUDGE_MODEL)
+        # Unset or blank CLI and env fall back to DEFAULT_JUDGE_MODEL.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(eval_mod.resolve_judge_model(), eval_mod.DEFAULT_JUDGE_MODEL)
+        with mock.patch.dict(os.environ, {"EVAL_JUDGE_MODEL": "   "}, clear=True):
+            self.assertEqual(eval_mod.resolve_judge_model("  "), eval_mod.DEFAULT_JUDGE_MODEL)
 
-        # Reviewer matching default judge family ('anthropic') automatically falls back to 'google'.
-        selected_fallback = eval_mod.resolve_judge_model(
-            review_model="openrouter/anthropic/claude-sonnet-4.6",
-            env={"EVAL_JUDGE_MODEL": "openrouter:anthropic/claude-sonnet-4.6"},
-        )
-        self.assertEqual(selected_fallback, eval_mod.FALLBACK_JUDGE_MODEL)
-        self.assertNotEqual(
-            eval_mod.extract_model_family(selected_fallback),
-            "anthropic",
-        )
-
-        # Explicit cross-family override succeeds and normalizes openrouter/ prefix.
-        explicit_ok = eval_mod.resolve_judge_model(
-            review_model="openrouter/anthropic/claude-sonnet-4.6",
-            explicit_judge_model="openrouter/openai/gpt-5.2",
-            env={},
-        )
-        self.assertEqual(explicit_ok, "openrouter:openai/gpt-5.2")
-
-        # Explicit same-family override fails fast.
-        with self.assertRaises(eval_mod.JudgeConfigError):
-            eval_mod.resolve_judge_model(
-                review_model="openrouter/anthropic/claude-sonnet-4.6",
-                explicit_judge_model="openrouter/anthropic/claude-opus-4.6",
-                env={},
+        # EVAL_JUDGE_MODEL overrides DEFAULT_JUDGE_MODEL and normalizes openrouter/.
+        with mock.patch.dict(
+            os.environ,
+            {"EVAL_JUDGE_MODEL": "openrouter/google/gemini-2.5-pro"},
+            clear=True,
+        ):
+            self.assertEqual(
+                eval_mod.resolve_judge_model(),
+                "openrouter:google/gemini-2.5-pro",
+            )
+            # Explicit --judge-model overrides EVAL_JUDGE_MODEL (same-family allowed).
+            self.assertEqual(
+                eval_mod.resolve_judge_model("openrouter/anthropic/claude-opus-4.6"),
+                "openrouter:anthropic/claude-opus-4.6",
             )
 
-        # CLI fails fast when OPENROUTER_API_KEY is missing or explicit same-family judge is passed.
+        # CLI fails fast when OPENROUTER_API_KEY is missing, and accepts same-family --judge-model.
         with tempfile.TemporaryDirectory() as tmp:
             art_dir = Path(tmp)
             (art_dir / "review.json").write_text(
-                _make_valid_review_output().model_dump_json(), encoding="utf-8"
+                _make_valid_review_output(findings=[]).model_dump_json(),
+                encoding="utf-8",
             )
             (art_dir / "run-meta.json").write_text(
                 _make_run_meta().model_dump_json(),
@@ -714,11 +703,12 @@ class EvaluateReviewTests(unittest.TestCase):
                 any("OPENROUTER_API_KEY" in msg for msg in missing_logs.output)
             )
 
+            stdout_buf = io.StringIO()
             with (
                 mock.patch.dict(
                     os.environ, {"OPENROUTER_API_KEY": "sk-or-test"}, clear=True
                 ),
-                self.assertLogs("evaluate_review", level="ERROR") as family_logs,
+                contextlib.redirect_stdout(stdout_buf),
             ):
                 self.assertEqual(
                     eval_mod.main(
@@ -729,11 +719,10 @@ class EvaluateReviewTests(unittest.TestCase):
                             "openrouter/anthropic/claude-opus-4.6",
                         ]
                     ),
-                    1,
+                    0,
                 )
-            self.assertTrue(
-                any("shares provider family" in msg for msg in family_logs.output)
-            )
+            status = json.loads(stdout_buf.getvalue())
+            self.assertEqual(status["judge_model"], "openrouter:anthropic/claude-opus-4.6")
 
     def test_finding_quality_evaluator_short_circuits_skips_zero_and_judges_adversarially(
         self,
@@ -1196,7 +1185,7 @@ class EvaluateReviewTests(unittest.TestCase):
                 "unknown",
             )
 
-            # Enriches correlation, cross-family fallback, and summary when run-context.json is present.
+            # Enriches correlation and summary when run-context.json is present.
             (art_dir / "run-context.json").write_text(
                 _make_run_context(
                     target_repo="wood-push-melon/demo",
@@ -1234,8 +1223,8 @@ class EvaluateReviewTests(unittest.TestCase):
             payload = json.loads(report_out.read_text(encoding="utf-8"))
             self.assertEqual(payload["schema_version"], "2.0")
             self.assertEqual(payload["correlation"]["case_id"], "wood-push-melon/demo#7")
-            # Reviewer used anthropic -> automatic fallback to google family.
-            self.assertEqual(payload["judge_model"], eval_mod.FALLBACK_JUDGE_MODEL)
+            # Same-family review and judge models are allowed; defaults to DEFAULT_JUDGE_MODEL.
+            self.assertEqual(payload["judge_model"], eval_mod.DEFAULT_JUDGE_MODEL)
             self.assertEqual(payload["summary_metrics"]["verified_actionable_rate"], 1.0)
             self.assertEqual(payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
             self.assertNotIn("template_compliant", payload["run_evaluation"])
