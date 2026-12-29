@@ -99,7 +99,7 @@ though a personal fork is safer.
    - Default model: `/opencode-review`
    - Model override: `/opencode-review model=openrouter/google/gemini-3.8-flash`
    - With reviewer focus note:
-     `/opencode-review model=openrouter/deepseek/deepseek-v4-flash focus on Juju secret rotation and terraform outputs`
+     `/opencode-review model=openrouter/moonshotai/kimi-k3.2-flash focus on Juju secret rotation and terraform outputs`
 4. Or trigger a review manually without commenting from the **Actions** tab of
    this central repository via **Centralized OpenCode v2 Code Review -> Run workflow**.
 
