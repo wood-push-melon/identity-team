@@ -681,10 +681,6 @@ def resolve_judge_model(
 class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
     """Verify `code-review` skill activation, schema read, and stack reference selection."""
 
-    def get_evaluator_version(self) -> str:
-        """Return version identifier for deterministic skill/reference checks."""
-        return "v2"
-
     def evaluate(
         self,
         ctx: EvaluatorContext[RunEvalInput, str, RunEvalMetadata],
@@ -749,10 +745,6 @@ class TraceHealthEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
     """Verify clean agent exit, absence of tool-error loops or policy denials, and telemetry."""
 
     consecutive_error_limit: int = 3
-
-    def get_evaluator_version(self) -> str:
-        """Return version identifier for trace health checks."""
-        return "v1"
 
     def evaluate(
         self,
@@ -883,10 +875,6 @@ class FindingQualityEvaluator(
         repr=False,
         compare=False,
     )
-
-    def get_evaluator_version(self) -> str:
-        """Return version identifier for the adversarial finding rubric."""
-        return "v1"
 
     def _get_agent(self) -> Agent[None, FindingVerdict]:
         """Lazily construct and reuse the structured `pydantic-ai` judge agent."""
