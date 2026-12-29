@@ -34,7 +34,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEFAULT_MODEL: "openrouter/moonshotai/kimi-k3.2-flash"
+  DEFAULT_MODEL: "openrouter/moonshotai/kimi-k3.1-pro"
   DEFAULT_EVAL_JUDGE_MODEL: "openrouter:anthropic/claude-sonnet-4.6"
   ALLOWED_REPO_OWNERS: "wood-push-melon|canonical"
   OPENCODE_CLI_VERSION: "2.7.0"
