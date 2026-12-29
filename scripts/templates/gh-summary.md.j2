@@ -1,0 +1,76 @@
+{% set sections = [] %}
+{% if context is not none %}
+{% set header_section %}
+### OpenCode v2 Centralized Code Review Run
+
+**Target PR:** `{{ context.target_repo }}#{{ context.pr_number }}` (`{{ context.head_sha[:7] }}`) · **Model:** `{{ context.model }}` · **Agent:** `{{ context.agent_name }}@{{ context.agent_version }}` · **Skill:** `{{ context.skill_version }}` · **Exit Code:** `{{ context.exit_code }}`
+{% endset %}
+{% set _ = sections.append(header_section.strip()) %}
+{% endif %}
+{% if meta is not none %}
+{% set telemetry_section %}
+### Agent Trace Telemetry
+
+| Metric | Value |
+| --- | --- |
+| **Session ID** | `{{ meta.session_id or 'n/a' }}` |
+| **Steps / Tool Calls** | `{{ meta.step_count }}` steps · {{ meta.tool_calls | length }} calls ({{ tool_breakdown }}) |
+| **Tokens (in / out / reasoning / cache)** | {{ meta.tokens.input }} / {{ meta.tokens.output }} / {{ meta.tokens.reasoning }} / {{ meta.tokens.cache_read }} |
+| **Estimated Cost (USD)** | `${{ "%.6f" | format(meta.cost_usd) }}` |
+{% if meta.errors %}
+
+**Errors observed in trace:**
+
+{% for err in meta.errors %}
+- `{{ err | md_cell }}`
+{% endfor %}
+{% endif %}
+{% endset %}
+{% set _ = sections.append(telemetry_section.strip()) %}
+{% endif %}
+{% if eval_report is not none %}
+{% set eval_section %}
+### Code Review Evaluation Scorecard
+
+**Case:** `{{ eval_report.correlation.case_id }}` · **Verdict:** `{{ eval_report.verdict }}` (🔴 {{ eval_report.finding_counts.get('blocking', 0) }} · 🟠 {{ eval_report.finding_counts.get('important', 0) }} · 🟡 {{ eval_report.finding_counts.get('suggestion', 0) }}) · **Reviewer:** `{{ eval_report.run_evaluation.attributes.get('model', 'unknown') }}` · **Judge:** `{{ eval_report.judge_model }}`
+
+#### Summary Quality Metrics
+
+| Metric | Value |
+| --- | --- |
+| Verified Actionable Rate | {{ eval_report.summary_metrics.verified_actionable_rate | rate_cell }} |
+| False-Positive / Disproved Rate | {{ eval_report.summary_metrics.false_positive_rate | rate_cell }} |
+| Nitpick / Noise Rate | {{ eval_report.summary_metrics.nitpick_rate | rate_cell }} |
+| Progressive Disclosure F1 | {% if eval_report.summary_metrics.progressive_disclosure_f1 is none %}not applicable{% else %}`{{ "%.4f" | format(eval_report.summary_metrics.progressive_disclosure_f1) }}`{% endif %} |
+
+#### Run & Trajectory Checks
+
+| Check | Result | Reason |
+| --- | --- | --- |
+{% for name, item in eval_report.run_evaluation.assertions.items() %}
+| `{{ name }}` | {% if item.value %}✅ PASS{% else %}❌ FAIL{% endif %} | {{ item.reason | md_cell }} |
+{% endfor %}
+
+#### Per-Finding Adversarial Audit
+
+{% if not finding_rows %}
+_not applicable — 0 findings extracted (per-finding judge skipped at $0 cost)._
+{% else %}
+| Finding | Severity | Citation | Target Exists | Actionable Defect | Survives Disproof | Audit Reason |
+| --- | --- | --- | --- | --- | --- | --- |
+{% for row in finding_rows %}
+| `{{ row.finding_id }}` | `{{ row.severity }}` | {{ row.citation_cell }} | {% if row.target_ok %}✅{% else %}❌{% endif %} | {% if row.actionable_ok %}✅{% else %}❌{% endif %} | {% if row.survives_ok %}✅{% else %}❌{% endif %} | {{ row.reason | md_cell }} |
+{% endfor %}
+{% endif %}
+{% if eval_report.evaluator_failures %}
+
+#### Evaluator Failures
+
+{% for failure in eval_report.evaluator_failures %}
+- `{{ failure.dataset }}` / `{{ failure.case }}` / `{{ failure.name }}`: {{ failure.error_message | md_cell }}
+{% endfor %}
+{% endif %}
+{% endset %}
+{% set _ = sections.append(eval_section.strip()) %}
+{% endif %}
+{{ sections | join('\n\n') }}

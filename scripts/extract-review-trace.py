@@ -14,7 +14,7 @@ import argparse
 import json
 import logging
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -320,10 +320,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.meta_out.parent.mkdir(parents=True, exist_ok=True)
     args.meta_out.write_text(meta.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
-    if args.summary_out:
-        args.summary_out.parent.mkdir(parents=True, exist_ok=True)
-        args.summary_out.write_text(format_step_summary(meta), encoding="utf-8")
-
     status = {
         "session_id": meta.session_id,
         "step_count": meta.step_count,
@@ -350,7 +346,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--review-out", type=Path, required=True, help="Output review.json path")
     parser.add_argument("--meta-out", type=Path, required=True, help="Output run-meta.json path")
-    parser.add_argument("--summary-out", type=Path, default=None, help="Optional summary MD path")
 
     return parser.parse_args(argv)
 
@@ -503,42 +498,6 @@ def strip_json_fence(text: str) -> str:
     if len(lines) >= 2 and lines[0].strip().lower() in {"```json", "```"} and lines[-1].strip() == "```":
         return "\n".join(lines[1:-1]).strip()
     return stripped
-
-
-# --- Stage 3: Render Operational Telemetry Summary & Write Files ---
-
-
-def format_step_summary(meta: RunMeta) -> str:
-    """Render a concise GitHub Actions job summary table of trace telemetry."""
-    tool_counts = Counter(call.tool for call in meta.tool_calls)
-    tool_breakdown = (
-        ", ".join(f"`{name}`×{count}" for name, count in sorted(tool_counts.items()))
-        or "none"
-    )
-    tokens = meta.tokens
-
-    lines = [
-        "### Agent Trace Telemetry",
-        "",
-        "| Metric | Value |",
-        "| --- | --- |",
-        f"| **Session ID** | `{meta.session_id or 'n/a'}` |",
-        (
-            f"| **Steps / Tool Calls** | `{meta.step_count}` steps · "
-            f"{len(meta.tool_calls)} calls ({tool_breakdown}) |"
-        ),
-        (
-            "| **Tokens (in / out / reasoning / cache)** | "
-            f"{tokens.input} / {tokens.output} / {tokens.reasoning} / {tokens.cache_read} |"
-        ),
-        f"| **Estimated Cost (USD)** | `${meta.cost_usd:.6f}` |",
-    ]
-
-    if meta.errors:
-        lines.extend(["", "**Errors observed in trace:**", ""])
-        lines.extend(f"- `{err}`" for err in meta.errors)
-
-    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":

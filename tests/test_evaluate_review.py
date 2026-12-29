@@ -974,33 +974,29 @@ class EvaluateReviewTests(unittest.TestCase):
                 judge_model=judge_double,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
-            payload = eval_mod.serialize_evaluation_report(
+            report = eval_mod.serialize_evaluation_report(
                 artifact=artifact,
                 run_report=run_rep,
                 comment_report=comment_rep,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
+            payload = report.model_dump(mode="json")
 
-            self.assertEqual(payload["schema_version"], "2.0")
-            self.assertEqual(payload["correlation"]["target_repo"], "canonical/demo")
-            self.assertEqual(payload["correlation"]["pr_number"], 42)
-            self.assertEqual(payload["correlation"]["base_sha"], "base123")
-            self.assertEqual(payload["correlation"]["head_sha"], "head456")
-            self.assertEqual(payload["summary_metrics"]["verified_actionable_rate"], 0.5)
-            self.assertEqual(payload["summary_metrics"]["false_positive_rate"], 0.5)
-            self.assertEqual(payload["summary_metrics"]["nitpick_rate"], 0.0)
-            self.assertEqual(payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
+            self.assertNotIn("schema_version", payload)
+            self.assertEqual(report.correlation.target_repo, "canonical/demo")
+            self.assertEqual(report.correlation.pr_number, 42)
+            self.assertEqual(report.correlation.base_sha, "base123")
+            self.assertEqual(report.correlation.head_sha, "head456")
+            self.assertEqual(report.summary_metrics.verified_actionable_rate, 0.5)
+            self.assertEqual(report.summary_metrics.false_positive_rate, 0.5)
+            self.assertEqual(report.summary_metrics.nitpick_rate, 0.0)
+            self.assertEqual(report.summary_metrics.progressive_disclosure_f1, 1.0)
             self.assertNotIn("template_compliant", payload["run_evaluation"])
-            self.assertEqual(len(payload["finding_evaluations"]), 2)
-            self.assertTrue(payload["finding_evaluations"][0]["verified_actionable"])
-            self.assertFalse(payload["finding_evaluations"][1]["verified_actionable"])
+            self.assertEqual(len(report.finding_evaluations), 2)
+            self.assertTrue(report.finding_evaluations[0].verified_actionable)
+            self.assertFalse(report.finding_evaluations[1].verified_actionable)
 
-            md_summary = eval_mod.format_eval_summary(payload)
-            self.assertIn("`50.0%` (`0.5000`)", md_summary)
-            self.assertIn("`blocking-1:src/app.py:3`", md_summary)
-            self.assertIn("`important-1:src/app.py:2`", md_summary)
-
-            # 2. Zero-finding clean run -> null in JSON, "not applicable" in Markdown.
+            # 2. Zero-finding clean run -> null finding rates in JSON.
             zero_art = eval_mod.normalize_review_artifact(
                 run_meta=meta,
                 run_context=ctx,
@@ -1014,25 +1010,17 @@ class EvaluateReviewTests(unittest.TestCase):
                 judge_model=judge_double,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
-            zero_payload = eval_mod.serialize_evaluation_report(
+            zero_report = eval_mod.serialize_evaluation_report(
                 artifact=zero_art,
                 run_report=z_run_rep,
                 comment_report=z_comment_rep,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
-            self.assertIsNone(zero_payload["summary_metrics"]["verified_actionable_rate"])
-            self.assertIsNone(zero_payload["summary_metrics"]["false_positive_rate"])
-            self.assertIsNone(zero_payload["summary_metrics"]["nitpick_rate"])
-            self.assertEqual(
-                zero_payload["summary_metrics"]["progressive_disclosure_f1"], 1.0
-            )
-            self.assertEqual(zero_payload["finding_evaluations"], [])
-
-            zero_summary = eval_mod.format_eval_summary(zero_payload)
-            self.assertIn("| Verified Actionable Rate | not applicable |", zero_summary)
-            self.assertIn("| False-Positive / Disproved Rate | not applicable |", zero_summary)
-            self.assertIn("| Nitpick / Noise Rate | not applicable |", zero_summary)
-            self.assertNotIn("N/A", zero_summary)
+            self.assertIsNone(zero_report.summary_metrics.verified_actionable_rate)
+            self.assertIsNone(zero_report.summary_metrics.false_positive_rate)
+            self.assertIsNone(zero_report.summary_metrics.nitpick_rate)
+            self.assertEqual(zero_report.summary_metrics.progressive_disclosure_f1, 1.0)
+            self.assertEqual(zero_report.finding_evaluations, [])
 
     def test_end_to_end_extract_to_evaluate_with_and_without_context(self) -> None:
         def _e2e_judge(
@@ -1071,7 +1059,6 @@ class EvaluateReviewTests(unittest.TestCase):
             art_dir = tmp_path / "artifacts"
             art_dir.mkdir()
             report_out = tmp_path / "eval-report.json"
-            summary_out = tmp_path / "eval-summary.md"
 
             raw_review = f"```json\n{_make_valid_review_output().model_dump_json()}\n```"
             events = [
@@ -1213,29 +1200,26 @@ class EvaluateReviewTests(unittest.TestCase):
                         str(changed_file),
                         "--report-out",
                         str(report_out),
-                        "--summary-out",
-                        str(summary_out),
                     ],
                     judge_override=FunctionModel(_e2e_judge),
                 )
 
             self.assertEqual(rc_eval, 0)
             payload = json.loads(report_out.read_text(encoding="utf-8"))
-            self.assertEqual(payload["schema_version"], "2.0")
-            self.assertEqual(payload["correlation"]["case_id"], "wood-push-melon/demo#7")
+            self.assertNotIn("schema_version", payload)
+            validated = eval_mod.EvalReport.model_validate(payload)
+            self.assertEqual(validated.correlation.case_id, "wood-push-melon/demo#7")
             # Same-family review and judge models are allowed; defaults to DEFAULT_JUDGE_MODEL.
-            self.assertEqual(payload["judge_model"], eval_mod.DEFAULT_JUDGE_MODEL)
-            self.assertEqual(payload["summary_metrics"]["verified_actionable_rate"], 1.0)
-            self.assertEqual(payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
+            self.assertEqual(validated.judge_model, eval_mod.DEFAULT_JUDGE_MODEL)
+            self.assertEqual(validated.summary_metrics.verified_actionable_rate, 1.0)
+            self.assertEqual(validated.summary_metrics.progressive_disclosure_f1, 1.0)
             self.assertNotIn("template_compliant", payload["run_evaluation"])
-            self.assertTrue(
-                payload["run_evaluation"]["assertions"]["schema_read"]["value"]
-            )
+            self.assertTrue(validated.run_evaluation.assertions["schema_read"].value)
             self.assertFalse(
-                payload["run_evaluation"]["assertions"]["no_tool_error_loops"]["value"]
+                validated.run_evaluation.assertions["no_tool_error_loops"].value
             )
-            self.assertTrue(summary_out.is_file())
             status_line = json.loads(stdout_buf.getvalue())
+            self.assertNotIn("schema_version", status_line)
             self.assertEqual(status_line["finding_count"], 1)
 
             # Invalid review.json still runs RunDataset with 0 findings.

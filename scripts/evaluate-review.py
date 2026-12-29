@@ -36,7 +36,11 @@ from pydantic_evals.evaluators import (
 )
 from pydantic_evals.reporting import EvaluationReport
 from review_models import (
+    AssertionResult,
     EvalCorrelation,
+    EvalReport,
+    EvaluatorFailure,
+    FindingEvaluation,
     FindingEvidence,
     FindingSeverity,
     FindingVerdict,
@@ -44,14 +48,15 @@ from review_models import (
     ReviewFinding,
     ReviewOutput,
     RunContext,
+    RunEvaluation,
     RunMeta,
+    ScoreResult,
     SummaryMetrics,
     ToolCallRecord,
     compute_summary_counts,
     compute_verdict,
 )
 
-REPORT_SCHEMA_VERSION = "2.0"
 DEFAULT_JUDGE_MODEL = "openrouter:anthropic/claude-sonnet-4.6"
 RUN_DATASET_NAME = "code-review-run-eval"
 COMMENT_DATASET_NAME = "code-review-finding-eval"
@@ -93,8 +98,7 @@ Example:
     --repo-dir ./target \\
     --diff-file ./pr.diff \\
     --changed-files ./changed-files.txt \\
-    --report-out ./review-artifacts/eval-report.json \\
-    --summary-out ./review-artifacts/eval-summary.md
+    --report-out ./review-artifacts/eval-report.json
 
 Exit codes:
   0  Evaluation completed
@@ -195,8 +199,8 @@ def main(
         judge_model_label=judge_model,
     )
 
-    # Stage 4: Aggregate summary quality metrics, serialize JSON v2 report, and write outputs.
-    payload = serialize_evaluation_report(
+    # Stage 4: Aggregate summary quality metrics, serialize typed report, and write outputs.
+    report = serialize_evaluation_report(
         artifact=artifact,
         run_report=run_report,
         comment_report=comment_report,
@@ -205,11 +209,7 @@ def main(
 
     if args.report_out:
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
-        args.report_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-    if args.summary_out:
-        args.summary_out.parent.mkdir(parents=True, exist_ok=True)
-        args.summary_out.write_text(format_eval_summary(payload), encoding="utf-8")
+        args.report_out.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
     if args.verbose:
         print(run_report.render(include_reasons=True), file=sys.stderr)
@@ -217,14 +217,13 @@ def main(
             print(comment_report.render(include_reasons=True), file=sys.stderr)
 
     status = {
-        "schema_version": payload["schema_version"],
         "case_id": artifact.correlation.case_id,
         "verdict": artifact.verdict,
         "finding_count": len(artifact.findings),
         "judge_model": judge_model,
-        "summary_metrics": payload["summary_metrics"],
-        "run_assertion_pass_rate": payload["run_evaluation"]["assertion_pass_rate"],
-        "evaluator_failures": len(payload["evaluator_failures"]),
+        "summary_metrics": report.summary_metrics.model_dump(mode="json"),
+        "run_assertion_pass_rate": report.run_evaluation.assertion_pass_rate,
+        "evaluator_failures": len(report.evaluator_failures),
     }
     print(json.dumps(status))
 
@@ -275,12 +274,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional output path for structured eval-report.json",
-    )
-    parser.add_argument(
-        "--summary-out",
-        type=Path,
-        default=None,
-        help="Optional output path for Markdown job summary eval-summary.md",
     )
     parser.add_argument(
         "--verbose",
@@ -1079,6 +1072,12 @@ def compute_summary_metrics(
     )
 
 
+def _is_assertion_passed(assertions: Mapping[str, AssertionResult], key: str) -> bool:
+    """Return whether `key` is present in `assertions` and evaluated to `True`."""
+    result = assertions.get(key)
+    return result.value if result is not None else False
+
+
 def serialize_evaluation_report(
     *,
     artifact: ReviewArtifact,
@@ -1087,24 +1086,29 @@ def serialize_evaluation_report(
         EvaluationReport[FindingEvalInput, ReviewFinding, FindingEvalMetadata] | None
     ),
     judge_model_label: str,
-) -> dict[str, Any]:
-    """Serialize `RunDataset` + `CommentDataset` results into a versioned JSON payload."""
+) -> EvalReport:
+    """Build a validated `EvalReport` from `RunDataset` and optional `CommentDataset` results."""
     run_case = run_report.cases[0]
     run_assertions = {
-        name: {"value": bool(res.value), "reason": res.reason}
+        name: AssertionResult(value=bool(res.value), reason=res.reason)
         for name, res in sorted(run_case.assertions.items())
     }
     run_scores = {
-        name: {"value": res.value, "reason": res.reason}
+        name: ScoreResult(value=res.value, reason=res.reason)
         for name, res in sorted(run_case.scores.items())
     }
-    run_passed = sum(1 for item in run_assertions.values() if item["value"])
+    run_passed = sum(1 for item in run_assertions.values() if item.value)
     run_pass_rate = (
         round(run_passed / len(run_assertions), 4) if run_assertions else 1.0
     )
 
     run_failures = [
-        {"dataset": RUN_DATASET_NAME, "case": run_case.name, "name": f.name, "error_message": f.error_message}
+        EvaluatorFailure(
+            dataset=RUN_DATASET_NAME,
+            case=run_case.name,
+            name=f.name,
+            error_message=f.error_message,
+        )
         for f in run_case.evaluator_failures
     ]
 
@@ -1113,183 +1117,76 @@ def serialize_evaluation_report(
         extracted_counts[finding.severity.value.lower()] += 1
 
     finding_by_id = {finding.finding_id: finding for finding in artifact.findings}
-    finding_evaluations: list[dict[str, Any]] = []
-    comment_failures: list[dict[str, str]] = []
+    finding_evaluations: list[FindingEvaluation] = []
+    comment_failures: list[EvaluatorFailure] = []
 
     if comment_report is not None:
         for case in comment_report.cases:
             finding = finding_by_id[case.name]
             evidence = artifact.evidence[finding.finding_id]
             case_assertions = {
-                name: {"value": bool(res.value), "reason": res.reason}
+                name: AssertionResult(value=bool(res.value), reason=res.reason)
                 for name, res in sorted(case.assertions.items())
             }
-            target_ok = bool(case_assertions.get("target_exists", {}).get("value", False))
-            actionable_ok = bool(
-                case_assertions.get("is_actionable_defect", {}).get("value", False)
-            )
-            survives_ok = bool(
-                case_assertions.get("survives_disproof", {}).get("value", False)
-            )
+            target_ok = _is_assertion_passed(case_assertions, "target_exists")
+            actionable_ok = _is_assertion_passed(case_assertions, "is_actionable_defect")
+            survives_ok = _is_assertion_passed(case_assertions, "survives_disproof")
             case_failures = [
-                {
-                    "dataset": COMMENT_DATASET_NAME,
-                    "case": case.name,
-                    "name": f.name,
-                    "error_message": f.error_message,
-                }
+                EvaluatorFailure(
+                    dataset=COMMENT_DATASET_NAME,
+                    case=case.name,
+                    name=f.name,
+                    error_message=f.error_message,
+                )
                 for f in case.evaluator_failures
             ]
             comment_failures.extend(case_failures)
 
             finding_evaluations.append(
-                {
-                    "finding_id": finding.finding_id,
-                    "severity": finding.severity.value,
-                    "citation": finding.citation,
-                    "file_path": finding.file_path,
-                    "line_start": finding.line_start,
-                    "line_end": finding.line_end,
-                    "title": finding.title,
-                    "verified_actionable": target_ok and actionable_ok and survives_ok,
-                    "disproof_attempt": case.attributes.get("disproof_attempt"),
-                    "assertions": case_assertions,
-                    "finding": finding.model_dump(mode="json"),
-                    "evidence": evidence.model_dump(mode="json"),
-                    "evaluator_failures": case_failures,
-                }
+                FindingEvaluation(
+                    finding_id=finding.finding_id,
+                    severity=finding.severity,
+                    citation=finding.citation,
+                    file_path=finding.file_path,
+                    line_start=finding.line_start,
+                    line_end=finding.line_end,
+                    title=finding.title,
+                    verified_actionable=target_ok and actionable_ok and survives_ok,
+                    disproof_attempt=case.attributes.get("disproof_attempt"),
+                    assertions=case_assertions,
+                    finding=finding,
+                    evidence=evidence,
+                    evaluator_failures=case_failures,
+                )
             )
 
     summary_metrics = compute_summary_metrics(
         run_report=run_report,
         comment_report=comment_report,
     )
-    all_failures = [*run_failures, *comment_failures]
 
-    return {
-        "schema_version": REPORT_SCHEMA_VERSION,
-        "experiment_name": EXPERIMENT_NAME,
-        "correlation": artifact.correlation.model_dump(mode="json"),
-        "judge_model": judge_model_label,
-        "verdict": artifact.verdict,
-        "finding_counts": extracted_counts,
-        "summary_metrics": summary_metrics.model_dump(mode="json"),
-        "run_evaluation": {
-            "dataset_name": RUN_DATASET_NAME,
-            "skill_loaded": bool(
-                run_assertions.get("skill_loaded", {}).get("value", False)
-            ),
-            "references_read": derive_references_read(artifact.run_meta),
-            "assertion_pass_rate": run_pass_rate,
-            "assertions": run_assertions,
-            "scores": run_scores,
-            "metrics": dict(sorted(run_case.metrics.items())),
-            "attributes": dict(sorted(run_case.attributes.items())),
-            "evaluator_failures": run_failures,
-        },
-        "finding_evaluations": finding_evaluations,
-        "evaluator_failures": all_failures,
-        "timestamp_utc": datetime.now(UTC).isoformat(),
-    }
-
-
-def _escape_md_cell(value: Any) -> str:
-    """Sanitize text for single-line Markdown table cells."""
-    return str(value or "").replace("|", "\\|").replace("\n", " ").strip()
-
-
-def _format_rate_cell(rate: float | None) -> str:
-    """Format a `0.0..1.0` rate or `"not applicable"` when `None`."""
-    if rate is None:
-        return "not applicable"
-    return f"`{rate * 100:.1f}%` (`{rate:.4f}`)"
-
-
-def format_eval_summary(payload: Mapping[str, Any]) -> str:
-    """Render a Markdown scorecard suitable for `$GITHUB_STEP_SUMMARY`."""
-    correlation = payload["correlation"]
-    counts = payload["finding_counts"]
-    metrics = payload["summary_metrics"]
-    run_eval = payload["run_evaluation"]
-    run_assertions = run_eval["assertions"]
-    finding_evals = payload["finding_evaluations"]
-
-    reviewer_model = run_eval["attributes"].get("model", "unknown")
-    f1_val = metrics.get("progressive_disclosure_f1")
-    f1_cell = "not applicable" if f1_val is None else f"`{f1_val:.4f}`"
-
-    lines = [
-        "### Code Review Evaluation Scorecard",
-        "",
-        (
-            f"**Case:** `{correlation['case_id']}` · "
-            f"**Verdict:** `{payload['verdict']}` "
-            f"(🔴 {counts['blocking']} · 🟠 {counts['important']} · 🟡 {counts['suggestion']}) · "
-            f"**Reviewer:** `{reviewer_model}` · "
-            f"**Judge:** `{payload['judge_model']}`"
+    return EvalReport(
+        experiment_name=EXPERIMENT_NAME,
+        correlation=artifact.correlation,
+        judge_model=judge_model_label,
+        verdict=artifact.verdict,
+        finding_counts=extracted_counts,
+        summary_metrics=summary_metrics,
+        run_evaluation=RunEvaluation(
+            dataset_name=RUN_DATASET_NAME,
+            skill_loaded=_is_assertion_passed(run_assertions, "skill_loaded"),
+            references_read=derive_references_read(artifact.run_meta),
+            assertion_pass_rate=run_pass_rate,
+            assertions=run_assertions,
+            scores=run_scores,
+            metrics=dict(sorted(run_case.metrics.items())),
+            attributes=dict(sorted(run_case.attributes.items())),
+            evaluator_failures=run_failures,
         ),
-        "",
-        "#### Summary Quality Metrics",
-        "",
-        "| Metric | Value |",
-        "| --- | --- |",
-        f"| Verified Actionable Rate | {_format_rate_cell(metrics['verified_actionable_rate'])} |",
-        f"| False-Positive / Disproved Rate | {_format_rate_cell(metrics['false_positive_rate'])} |",
-        f"| Nitpick / Noise Rate | {_format_rate_cell(metrics['nitpick_rate'])} |",
-        f"| Progressive Disclosure F1 | {f1_cell} |",
-        "",
-        "#### Run & Trajectory Checks",
-        "",
-        "| Check | Result | Reason |",
-        "| --- | --- | --- |",
-    ]
-
-    for name, item in run_assertions.items():
-        badge = "✅ PASS" if item["value"] else "❌ FAIL"
-        lines.append(f"| `{name}` | {badge} | {_escape_md_cell(item.get('reason'))} |")
-
-    lines.extend(["", "#### Per-Finding Adversarial Audit", ""])
-    if not finding_evals:
-        lines.append(
-            "_not applicable — 0 findings extracted (per-finding judge skipped at $0 cost)._"
-        )
-    else:
-        lines.extend(
-            [
-                "| Finding | Severity | Citation | Target Exists | Actionable Defect | Survives Disproof | Audit Reason |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for item in finding_evals:
-            assertions = item["assertions"]
-            t_ok = assertions.get("target_exists", {}).get("value", False)
-            a_ok = assertions.get("is_actionable_defect", {}).get("value", False)
-            s_ok = assertions.get("survives_disproof", {}).get("value", False)
-            primary_reason = (
-                assertions.get("target_exists", {}).get("reason")
-                if not t_ok
-                else (
-                    assertions.get("survives_disproof", {}).get("reason")
-                    if not s_ok
-                    else assertions.get("is_actionable_defect", {}).get("reason")
-                )
-            )
-            citation_cell = f"`{item['citation']}`" if item["citation"] else "unanchored"
-            lines.append(
-                f"| `{item['finding_id']}` | `{item['severity']}` | {citation_cell} | "
-                f"{'✅' if t_ok else '❌'} | {'✅' if a_ok else '❌'} | {'✅' if s_ok else '❌'} | "
-                f"{_escape_md_cell(primary_reason)} |"
-            )
-
-    if payload["evaluator_failures"]:
-        lines.extend(["", "#### Evaluator Failures", ""])
-        for failure in payload["evaluator_failures"]:
-            lines.append(
-                f"- `{failure['dataset']}` / `{failure['case']}` / `{failure['name']}`: "
-                f"{failure['error_message']}"
-            )
-
-    return "\n".join(lines) + "\n"
+        finding_evaluations=finding_evaluations,
+        evaluator_failures=[*run_failures, *comment_failures],
+        timestamp_utc=datetime.now(UTC).isoformat(),
+    )
 
 
 if __name__ == "__main__":

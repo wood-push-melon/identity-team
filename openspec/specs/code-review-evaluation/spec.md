@@ -95,16 +95,16 @@ The evaluation runner SHALL require the `OPENROUTER_API_KEY` environment variabl
 - **WHEN** `--judge-model` is omitted and `EVAL_JUDGE_MODEL` is set, or both are omitted or blank
 - **THEN** the runner selects `EVAL_JUDGE_MODEL` when non-blank and otherwise selects `DEFAULT_JUDGE_MODEL`
 
-### Requirement: Emit quality scorecards, structured reports, and non-blocking workflow summaries
-The system SHALL compute run-level summary quality metrics—`verified_actionable_rate`, `false_positive_rate`, `nitpick_rate` (each `null` when finding count is `0`), and `progressive_disclosure_f1`—and SHALL write both a Markdown scorecard and a JavaScript Object Notation (JSON) report containing pull-request, commit, and finding correlation metadata. In continuous integration (CI), evaluation MUST execute after trace extraction without blocking review comment publication.
+### Requirement: Emit structured evaluation reports and non-blocking workflow results
+The evaluation system SHALL compute run-level summary quality metrics (`null` finding rates when finding count is `0`) and emit a schema-validated JSON report with correlation metadata, omitting `schema_version` and Markdown scorecard generation. In continuous integration (CI), evaluation MUST run after trace extraction without blocking review comment publication.
 
 #### Scenario: Multi-finding run produces summary quality metrics and correlation metadata
 - **WHEN** evaluation completes on a review with `2` findings where `1` passes all checks and `1` fails `survives_disproof`
-- **THEN** the JSON report records `verified_actionable_rate = 0.5`, `false_positive_rate = 0.5`, per-finding verdicts keyed by `finding_id` alongside `{target_repo, pr_number, base_sha, head_sha}`, and the Markdown summary renders both the run-level scorecard and the per-finding breakdown table
+- **THEN** the JSON report records `verified_actionable_rate = 0.5`, `false_positive_rate = 0.5`, per-finding verdicts keyed by `finding_id` alongside `{target_repo, pr_number, base_sha, head_sha}`, omits `schema_version`, and omits any Markdown summary output option
 
 #### Scenario: Zero-finding run serializes null finding metric rates
 - **WHEN** evaluation completes on a review with `0` findings
-- **THEN** `verified_actionable_rate`, `false_positive_rate`, and `nitpick_rate` are `null` in JSON (`"not applicable"` in Markdown) while run-level assertions and `progressive_disclosure_f1` are still reported
+- **THEN** `verified_actionable_rate`, `false_positive_rate`, and `nitpick_rate` are `null` in JSON while run-level assertions and `progressive_disclosure_f1` are still reported
 
 #### Scenario: Workflow evaluation failure does not block review comment publication
 - **WHEN** the post-trace evaluation step exits non-zero in the GitHub Actions workflow

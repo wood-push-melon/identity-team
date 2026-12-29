@@ -22,12 +22,14 @@ mixed-language projects).
 - `examples/caller-workflows/opencode-review.yaml` — Thin trigger workflow to
   install as `.github/workflows/opencode-review.yaml` in participating target
   repositories.
-- `scripts/review_models.py` — Shared Pydantic v2 models (`TokenUsage`,
-  `ToolCallRecord`, `RunMeta`, `RunContext`, structured output models
-  `FindingFix`, `ReviewFindingItem`, `ReviewOutput`, plus normalized evaluation
-  models `EvalCorrelation`, `ReviewFinding`, `FindingEvidence`,
-  `FindingVerdict`, `SummaryMetrics`, and `ReviewArtifact`) defining the
-  extraction, rendering, and evaluation contract.
+- `scripts/review_models.py` — Shared Pydantic v2 contract models organized into
+  logical sections: trace/execution metadata (`TokenUsage`, `ToolCallRecord`,
+  `RunMeta`, `RunContext`), canonical structured review output (`FindingFix`,
+  `ReviewFindingItem`, `ReviewOutput`), normalized evaluation models
+  (`EvalCorrelation`, `ReviewFinding`, `FindingEvidence`, `FindingVerdict`,
+  `SummaryMetrics`, `ReviewArtifact`), and typed evaluation report contract
+  models (`AssertionResult`, `ScoreResult`, `EvaluatorFailure`,
+  `RunEvaluation`, `FindingEvaluation`, `EvalReport`).
 - `scripts/extract-review-trace.py` — PEP 723 (`uv run`, `pydantic>=2`) trace
   extractor that strips any outer Markdown JSON fence into `review.json` and
   writes pure trace facts (`run-meta.json`) from OpenCode v2 NDJSON traces.
@@ -36,10 +38,16 @@ mixed-language projects).
   against `ReviewOutput`, deterministically computes `verdict` and per-severity
   counts, and renders `review.md` via
   `scripts/templates/review-comment.md.j2`.
+- `scripts/render-gh-summary.py` — Standalone file-driven PEP 723 (`uv run`,
+  `pydantic>=2`, `jinja2>=3.1`) renderer that validates available
+  `run-context.json`, `run-meta.json`, and `eval-report.json` artifacts and
+  renders unified GitHub Actions job summary Markdown (`gh-summary.md`) via
+  `scripts/templates/gh-summary.md.j2`.
 - `scripts/evaluate-review.py` — PEP 723 (`uv run`) two-dataset Pydantic Evals
   post-trace evaluator (direct `review.json` ingestion with zero Markdown
   parsing, deterministic `RunDataset` trajectory/reference checks, and
-  short-circuited adversarial `CommentDataset` judge).
+  short-circuited adversarial `CommentDataset` judge) emitting typed
+  `eval-report.json`.
 - `evals/code-review/` — Trigger-optimization query set (`trigger-queries.json`)
   and seeded multi-stack evaluation rubric (`review-cases.json`).
 
@@ -185,16 +193,17 @@ Every centralized CI run uploads a 90-day artifact named
 - `review.md` — Deterministically rendered GitHub PR comment Markdown produced
   by `scripts/render-review-comment.py` from `review.json` (starting with
   `<!-- OPENCODE_CODE_REVIEW -->` on line 1).
-- `eval-report.json` — Versioned (`schema_version: "2.0"`) Pydantic Evals report
+- `eval-report.json` — Schema-validated (`EvalReport`) Pydantic Evals report
   containing pull-request/commit/session `correlation` metadata, run-level
   `summary_metrics` (`verified_actionable_rate`, `false_positive_rate`,
   `nitpick_rate` as `null` on `0`-finding clean reviews, plus
   `progressive_disclosure_f1`), deterministic `run_evaluation` assertions and
   telemetry, and per-finding `finding_evaluations` with bounded evidence and
   adversarial `disproof_attempt` records.
-- `eval-summary.md` — Markdown scorecard (summary quality metrics, run/trajectory
-  checks, and per-finding adversarial audit table) appended to
-  `$GITHUB_STEP_SUMMARY`.
+- `gh-summary.md` — Unified GitHub Actions job summary Markdown rendered from
+  available `run-context.json`, `run-meta.json`, and `eval-report.json`
+  artifacts by `scripts/render-gh-summary.py` and appended to
+  `$GITHUB_STEP_SUMMARY` when non-empty.
 - `stderr.log` — CLI diagnostics.
 
 ### Two-Dataset Post-Trace Evaluation Architecture
@@ -240,8 +249,14 @@ uv run scripts/evaluate-review.py \
   --diff-file ./pr.diff \
   --changed-files ./changed-files.txt \
   --report-out ./eval-report.json \
-  --summary-out ./eval-summary.md \
   --verbose
+
+# Render unified GitHub Actions step summary Markdown from available JSON artifacts
+uv run scripts/render-gh-summary.py \
+  --context-json ./opencode-review-artifacts/run-context.json \
+  --meta-json ./opencode-review-artifacts/run-meta.json \
+  --eval-report ./eval-report.json \
+  --output ./gh-summary.md
 ```
 
 Pass `--judge-model <provider/model>` to explicitly override `EVAL_JUDGE_MODEL`

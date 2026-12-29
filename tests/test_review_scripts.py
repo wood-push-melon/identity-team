@@ -231,7 +231,6 @@ class ExtractReviewTraceTests(unittest.TestCase):
             session_file = tmp_path / "session.json"
             review_file = tmp_path / "review.md"
             meta_file = tmp_path / "run-meta.json"
-            summary_file = tmp_path / "step-summary.md"
 
             raw_text = "## Review without HTML marker\n**Verdict:** `APPROVE`"
             trace_file.write_text(
@@ -268,8 +267,6 @@ class ExtractReviewTraceTests(unittest.TestCase):
                         str(review_file),
                         "--meta-out",
                         str(meta_file),
-                        "--summary-out",
-                        str(summary_file),
                     ]
                 )
 
@@ -290,12 +287,6 @@ class ExtractReviewTraceTests(unittest.TestCase):
             self.assertNotIn("verdict", status)
             self.assertNotIn("template_compliant", status)
             self.assertNotIn("skill_loaded", status)
-
-            summary_text = summary_file.read_text(encoding="utf-8")
-            self.assertIn("Agent Trace Telemetry", summary_text)
-            self.assertNotIn("Output Source", summary_text)
-            self.assertNotIn("**Target PR**", summary_text)
-            self.assertNotIn("**Verdict**", summary_text)
 
     def test_extracts_skill_target_from_id_key_without_affecting_other_tools(
         self,

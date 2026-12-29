@@ -326,13 +326,6 @@ jobs:
               exit_code: $exit_code
             }' > "$RUNNER_TEMP/review-artifacts/run-context.json"
 
-          {
-            printf '### OpenCode v2 Centralized Code Review Run\n\n'
-            # shellcheck disable=SC2016 # backticks are literal Markdown, not command substitution
-            printf '**Target PR:** `%s#%s` (`%s`) · **Model:** `%s` · **Agent:** `opencode@%s` · **Skill:** `%s` · **Exit Code:** `%s`\n\n' \
-              "$TARGET_REPO" "$PR_NUMBER" "${HEAD_SHA:0:7}" "$MODEL" "${OPENCODE_VERSION:-unknown}" "$SKILL_VERSION" "$RUN_EXIT_CODE"
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Set Up uv
         if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -360,10 +353,7 @@ jobs:
             --trace "$RUNNER_TEMP/review-artifacts/trace.jsonl" \
             --session-json "$RUNNER_TEMP/review-artifacts/session.json" \
             --review-out "$RUNNER_TEMP/review-artifacts/review.json" \
-            --meta-out "$RUNNER_TEMP/review-artifacts/run-meta.json" \
-            --summary-out "$RUNNER_TEMP/review-artifacts/step-summary.md"
-
-          cat "$RUNNER_TEMP/review-artifacts/step-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            --meta-out "$RUNNER_TEMP/review-artifacts/run-meta.json"
 
       - name: Evaluate Code Review Result (Pydantic Evals)
         if: always() && steps.pr.outputs.state == 'open' && steps.extract.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.run_eval)
@@ -385,12 +375,7 @@ jobs:
             --repo-dir target \
             --diff-file "$RUNNER_TEMP/pr.diff" \
             --changed-files "$RUNNER_TEMP/changed-files.txt" \
-            --report-out "$RUNNER_TEMP/review-artifacts/eval-report.json" \
-            --summary-out "$RUNNER_TEMP/review-artifacts/eval-summary.md"
-
-          if [[ -s "$RUNNER_TEMP/review-artifacts/eval-summary.md" ]]; then
-            cat "$RUNNER_TEMP/review-artifacts/eval-summary.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
+            --report-out "$RUNNER_TEMP/review-artifacts/eval-report.json"
 
       - name: Render PR Review Comment from Structured JSON
         if: success() && steps.pr.outputs.state == 'open'
@@ -401,24 +386,6 @@ jobs:
           uv run _central/scripts/render-review-comment.py \
             --review-json "$RUNNER_TEMP/review-artifacts/review.json" \
             --output "$RUNNER_TEMP/review-artifacts/review.md"
-
-      - name: Upload Trace & Review Evaluation Artifacts
-        if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: opencode-review-${{ steps.meta.outputs.repo_slug }}-pr${{ steps.meta.outputs.pr_number }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/review-artifacts/trace.jsonl
-            ${{ runner.temp }}/review-artifacts/session.json
-            ${{ runner.temp }}/review-artifacts/run-meta.json
-            ${{ runner.temp }}/review-artifacts/run-context.json
-            ${{ runner.temp }}/review-artifacts/review.json
-            ${{ runner.temp }}/review-artifacts/review.md
-            ${{ runner.temp }}/review-artifacts/eval-report.json
-            ${{ runner.temp }}/review-artifacts/eval-summary.md
-            ${{ runner.temp }}/review-artifacts/stderr.log
-          retention-days: 90
-          if-no-files-found: warn
 
       - name: Post or Update PR Review Comment on Target Repo
         if: success() && steps.pr.outputs.state == 'open'
@@ -457,6 +424,40 @@ jobs:
               gh api --method DELETE "repos/${TARGET_REPO}/issues/comments/${DUP_ID}" || true
             fi
           done
+
+      - name: Render GitHub Step Summary
+        if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+
+          uv run _central/scripts/render-gh-summary.py \
+            --context-json "$RUNNER_TEMP/review-artifacts/run-context.json" \
+            --meta-json "$RUNNER_TEMP/review-artifacts/run-meta.json" \
+            --eval-report "$RUNNER_TEMP/review-artifacts/eval-report.json" \
+            --output "$RUNNER_TEMP/review-artifacts/gh-summary.md"
+
+          if [[ -s "$RUNNER_TEMP/review-artifacts/gh-summary.md" ]]; then
+            cat "$RUNNER_TEMP/review-artifacts/gh-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Trace & Review Evaluation Artifacts
+        if: always() && steps.pr.outputs.state == 'open' && steps.stage.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opencode-review-${{ steps.meta.outputs.repo_slug }}-pr${{ steps.meta.outputs.pr_number }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/review-artifacts/trace.jsonl
+            ${{ runner.temp }}/review-artifacts/session.json
+            ${{ runner.temp }}/review-artifacts/run-meta.json
+            ${{ runner.temp }}/review-artifacts/run-context.json
+            ${{ runner.temp }}/review-artifacts/review.json
+            ${{ runner.temp }}/review-artifacts/review.md
+            ${{ runner.temp }}/review-artifacts/eval-report.json
+            ${{ runner.temp }}/review-artifacts/gh-summary.md
+            ${{ runner.temp }}/review-artifacts/stderr.log
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Post Execution Failure Notice on Target PR
         if: failure() && steps.pr.outputs.state == 'open' && steps.meta.outcome == 'success'
