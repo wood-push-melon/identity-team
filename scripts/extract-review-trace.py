@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
@@ -27,6 +28,12 @@ from review_models import RunMeta, TokenUsage, ToolCallRecord
 _MAX_ARG_SUMMARY_LEN = 160
 _MAX_ERROR_LEN = 400
 _KNOWN_EVENT_TYPES = frozenset({"step_start", "step_finish", "text", "tool_use", "error"})
+# Matches a Markdown ```json or ``` fenced block (safe for JSON payloads because
+# newlines inside JSON strings are escaped as \n, never literal line breaks).
+_MARKDOWN_JSON_FENCE_RE = re.compile(
+    r"(?:^|\n)[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)",
+    re.DOTALL | re.IGNORECASE,
+)
 
 _EPILOG = """\
 Example:
@@ -492,12 +499,20 @@ def _last_exported_text(messages: Sequence[_SessionMessage]) -> str:
 
 
 def strip_json_fence(text: str) -> str:
-    """Unwrap a single outer ```json or ``` Markdown code fence when present."""
+    """Extract the review JSON body from raw or fenced assistant text.
+
+    When fenced blocks exist, returns the last ```` ```json ```` / ```` ``` ````
+    block and logs a warning if surrounding prose was stripped.
+    """
     stripped = text.strip()
-    lines = stripped.splitlines()
-    if len(lines) >= 2 and lines[0].strip().lower() in {"```json", "```"} and lines[-1].strip() == "```":
-        return "\n".join(lines[1:-1]).strip()
-    return stripped
+    matches = list(_MARKDOWN_JSON_FENCE_RE.finditer(stripped))
+    if not matches:
+        return stripped
+
+    last = matches[-1]
+    if last.start() > 0 or last.end() < len(stripped):
+        logger.warning("Stripped surrounding prose around fenced JSON in final assistant text")
+    return last.group(1).strip()
 
 
 if __name__ == "__main__":

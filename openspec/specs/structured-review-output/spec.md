@@ -29,11 +29,15 @@ Each finding in the structured review JSON SHALL specify `severity` (`BLOCKING`,
 - **THEN** the finding records `fix.instruction` and sets `fix.code_snippet` and `fix.code_language` to `null` (or omits them)
 
 ### Requirement: Strip outer Markdown JSON fences during trace extraction
-When extracting the final assistant response from an agent execution trace, the trace extractor SHALL deterministically strip a single outer Markdown code fence (` ```json ... ``` ` or ` ``` ... ``` `) if present before writing `review.json`, and SHALL exit `0` so trace telemetry (`run-meta.json`) is preserved even when the assistant response is empty or non-JSON.
+When extracting the final assistant response from an agent execution trace, the trace extractor SHALL extract the last Markdown fenced code block (` ```json ... ``` ` or ` ``` ... ``` `) when present before writing `review.json`, logging a warning if surrounding prose was stripped, and SHALL exit `0` so trace telemetry (`run-meta.json`) is preserved even when the assistant response is empty or non-JSON.
 
 #### Scenario: Assistant wraps valid JSON in a fenced json block
 - **WHEN** the final assistant message in the trace is wrapped in ```` ```json\n{...}\n``` ````
-- **THEN** the trace extractor writes the unwrapped `{...}` JSON payload to `review.json` and writes execution telemetry to `run-meta.json`
+- **THEN** the trace extractor writes the unwrapped `{...}` JSON payload to `review.json` without emitting a prose-stripping warning and writes execution telemetry to `run-meta.json`
+
+#### Scenario: Assistant includes prose around a fenced json block
+- **WHEN** the final assistant message contains reasoning prose before or after a ```` ```json\n{...}\n``` ```` block (or multiple fenced blocks where the last contains the review payload)
+- **THEN** the trace extractor writes the inner content of the last fenced block to `review.json` and logs a warning to standard error
 
 #### Scenario: Assistant emits raw unfenced JSON
 - **WHEN** the final assistant message in the trace starts and ends directly with `{...}`

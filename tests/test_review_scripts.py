@@ -363,6 +363,19 @@ class ExtractReviewTraceTests(unittest.TestCase):
         self.assertEqual(extract_mod.strip_json_fence(f"```\n{payload}\n```"), payload)
         self.assertEqual(extract_mod.strip_json_fence(f"  {payload}\n"), payload)
         self.assertEqual(extract_mod.strip_json_fence(""), "")
+        self.assertEqual(extract_mod.strip_json_fence("```json\n{bad json\n```"), "{bad json")
+
+        with self.assertLogs("extract_review_trace", level="WARNING"):
+            extracted = extract_mod.strip_json_fence(
+                f"I already have the diff. Let me finalize the review.\n\n```json\n{payload}\n```"
+            )
+        self.assertEqual(extracted, payload)
+
+        with self.assertLogs("extract_review_trace", level="WARNING"):
+            extracted_trailing = extract_mod.strip_json_fence(
+                f"Note:\n\n```json\n{{\"example\": 1}}\n```\n\n```json\n{payload}\n```\n\nDone."
+            )
+        self.assertEqual(extracted_trailing, payload)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
