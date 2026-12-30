@@ -6,20 +6,20 @@ Deterministically renders a unified GitHub Actions job step summary Markdown doc
 
 ## Requirements
 
-### Requirement: Render unified job summary from optional JSON artifacts
-The renderer SHALL accept optional paths to run-context JSON, trace-metadata JSON, and evaluation-report JSON alongside a required output path, and SHALL deterministically render each corresponding Markdown section (`OpenCode v2 Centralized Code Review Run`, `Agent Trace Telemetry`, and `Code Review Evaluation Scorecard`) only when its input file is present.
+### Requirement: Render unified job summary with role-grouped checks and direct verdicts
+The renderer SHALL read optional `run-context.json`, `run-meta.json`, and `eval-report.json` inputs and render each present section (`OpenCode v2 Centralized Code Review Run`, `Agent Trace Telemetry`, `Code Review Evaluation Scorecard`). The scorecard MUST omit any `Summary Quality Metrics` percentage table and per-finding counts summary table, group run checks into **Operational** and **Guardrail** (with `progressive_disclosure_f1`), and show direct per-finding categorical verdicts.
 
 #### Scenario: All three JSON artifacts are present
-- **WHEN** the renderer is invoked with existing valid `run-context.json`, `run-meta.json`, and `eval-report.json` files
-- **THEN** it writes a single Markdown document containing the run header line, the agent trace telemetry table (plus trace errors if any), and the evaluation scorecard (summary quality metrics, run/trajectory checks, per-finding audit table, and evaluator failures if any) and exits `0`
+- **WHEN** the renderer is invoked with existing valid `run-context.json`, `run-meta.json`, and `eval-report.json` files containing findings with both evaluated and short-circuited records
+- **THEN** it writes a single Markdown document containing the run header line, the agent trace telemetry table (plus trace errors if any), and the evaluation scorecard with Operational and Guardrail run checks (no percentage rate table and no per-finding counts table), a per-finding table showing `target_exists`, `survives_disproof`, `is_material_defect`, `severity_calibration`, and `not evaluated` for omitted short-circuit scores, and evaluator failures if any, and exits `0`
 
 #### Scenario: Evaluation report is missing
 - **WHEN** `run-context.json` and `run-meta.json` exist and are valid, while `eval-report.json` is omitted or does not exist
 - **THEN** the renderer emits only the run header and trace telemetry sections, omits the evaluation scorecard section without emitting placeholder text, and exits `0`
 
-#### Scenario: Zero-finding evaluation report renders not applicable rates
-- **WHEN** `eval-report.json` contains `0` finding evaluations and `null` finding rate metrics (`verified_actionable_rate`, `false_positive_rate`, `nitpick_rate`)
-- **THEN** the scorecard displays `not applicable` for those rates and skips the per-finding table with an explicit zero-finding note
+#### Scenario: Zero-finding evaluation report skips per-finding table
+- **WHEN** `eval-report.json` contains `0` finding evaluations
+- **THEN** the scorecard omits any percentage rate table, displays the Operational and Guardrail run checks (including `progressive_disclosure_f1`), skips the per-finding table with an explicit zero-finding note, and exits `0`
 
 #### Scenario: All input files are missing
 - **WHEN** none of the supplied input JSON files exist on disk (or no input flags are provided)

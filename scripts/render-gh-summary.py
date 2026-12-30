@@ -22,10 +22,34 @@ from typing import Any, TypeVar
 
 from jinja2 import Environment, FileSystemLoader
 from pydantic import BaseModel, ValidationError
-from review_models import EvalReport, RunContext, RunMeta
+from review_models import (
+    AssertionResult,
+    EvalReport,
+    RunContext,
+    RunMeta,
+)
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 _TEMPLATE_NAME = "gh-summary.md.j2"
+
+_OPERATIONAL_CHECKS = ("clean_exit", "no_tool_error_loops")
+_GUARDRAIL_CHECKS = (
+    "no_policy_denials",
+    "skill_loaded",
+    "review_schema_valid",
+    "expected_refs_loaded",
+    "no_irrelevant_refs",
+)
+_FINDING_SCORE_CHECKS = (
+    "survives_disproof",
+    "is_material_defect",
+    "severity_calibration",
+)
+_HEALTHY_SCORE_VALUES = {
+    "survives_disproof": "pass",
+    "is_material_defect": "pass",
+    "severity_calibration": "calibrated",
+}
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
@@ -51,37 +75,40 @@ def escape_md_cell(value: Any) -> str:
     return str(value or "").replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
 
 
-def format_rate_cell(rate: float | None) -> str:
-    """Format a `[0.0, 1.0]` quality rate or `'not applicable'` when `None`."""
-    if rate is None:
-        return "not applicable"
-    return f"`{rate * 100:.1f}%` (`{rate:.4f}`)"
-
-
 def format_tool_breakdown(meta: RunMeta) -> str:
     """Summarize tool invocation counts in sorted `` `tool`×count `` form."""
     counts = Counter(call.tool for call in meta.tool_calls)
     return ", ".join(f"`{name}`×{count}" for name, count in sorted(counts.items())) or "none"
 
 
+def _select_primary_reason(
+    target_ok: bool,
+    target: AssertionResult | None,
+    scores: dict[str, Any],
+) -> str | None:
+    """Pick the most diagnostic reason for a finding row."""
+    if not target_ok:
+        return target.reason if target is not None else None
+
+    for check in _FINDING_SCORE_CHECKS:
+        score = scores.get(check)
+        if score is not None and str(score.value) != _HEALTHY_SCORE_VALUES[check]:
+            return score.reason
+
+    survives = scores.get("survives_disproof")
+    return survives.reason if survives is not None else None
+
+
 def _build_finding_rows(report: EvalReport) -> list[dict[str, Any]]:
-    """Precompute flat display rows for the per-finding adversarial audit table."""
+    """Precompute flat display rows for the per-finding categorical audit table."""
     rows: list[dict[str, Any]] = []
     for item in report.finding_evaluations:
         target = item.assertions.get("target_exists")
-        actionable = item.assertions.get("is_actionable_defect")
-        survives = item.assertions.get("survives_disproof")
-
         target_ok = target.value if target is not None else False
-        actionable_ok = actionable.value if actionable is not None else False
-        survives_ok = survives.value if survives is not None else False
 
-        if not target_ok:
-            primary_reason = target.reason if target is not None else None
-        elif not survives_ok:
-            primary_reason = survives.reason if survives is not None else None
-        else:
-            primary_reason = actionable.reason if actionable is not None else None
+        def _score_label(check: str) -> str:
+            score = item.scores.get(check)
+            return str(score.value) if score is not None else "not evaluated"
 
         rows.append(
             {
@@ -89,9 +116,10 @@ def _build_finding_rows(report: EvalReport) -> list[dict[str, Any]]:
                 "severity": item.severity.value,
                 "citation_cell": f"`{item.citation}`" if item.citation else "unanchored",
                 "target_ok": target_ok,
-                "actionable_ok": actionable_ok,
-                "survives_ok": survives_ok,
-                "reason": primary_reason,
+                "survives_disproof": _score_label("survives_disproof"),
+                "is_material_defect": _score_label("is_material_defect"),
+                "severity_calibration": _score_label("severity_calibration"),
+                "reason": _select_primary_reason(target_ok, target, item.scores),
             }
         )
     return rows
@@ -115,15 +143,41 @@ def render_gh_summary(
         keep_trailing_newline=True,
     )
     env.filters["md_cell"] = escape_md_cell
-    env.filters["rate_cell"] = format_rate_cell
     template = env.get_template(_TEMPLATE_NAME)
+
+    if eval_report is not None:
+        assertions = eval_report.run_evaluation.assertions
+        operational_checks = [
+            (name, assertions[name])
+            for name in _OPERATIONAL_CHECKS
+            if name in assertions
+        ]
+        known_checks = set(_OPERATIONAL_CHECKS) | set(_GUARDRAIL_CHECKS)
+        guardrail_checks = [
+            (name, assertions[name])
+            for name in _GUARDRAIL_CHECKS
+            if name in assertions
+        ] + [
+            (name, assertions[name])
+            for name in sorted(assertions)
+            if name not in known_checks
+        ]
+        f1_score = eval_report.run_evaluation.scores.get("progressive_disclosure_f1")
+        finding_rows = _build_finding_rows(eval_report)
+    else:
+        operational_checks, guardrail_checks = [], []
+        f1_score = None
+        finding_rows = []
 
     rendered = template.render(
         context=context,
         meta=meta,
         eval_report=eval_report,
         tool_breakdown=format_tool_breakdown(meta) if meta is not None else "none",
-        finding_rows=_build_finding_rows(eval_report) if eval_report is not None else [],
+        operational_checks=operational_checks,
+        guardrail_checks=guardrail_checks,
+        f1_score=f1_score,
+        finding_rows=finding_rows,
     )
     stripped = rendered.strip()
     return f"{stripped}\n" if stripped else ""

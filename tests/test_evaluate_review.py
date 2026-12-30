@@ -44,7 +44,6 @@ from review_models import (  # noqa: E402
     ReviewOutput,
     RunContext,
     RunMeta,
-    SummaryMetrics,
 )
 
 
@@ -130,6 +129,8 @@ def _make_run_eval_ctx(
     changed_files: list[str] | None = None,
     has_charmcraft_yaml: bool = False,
     skill_loaded: bool | None = None,
+    review_schema_valid: bool | None = None,
+    review_schema_reason: str = "",
     references_read: list[str] | None = None,
     denied_tool_calls: list[str] | None = None,
 ) -> EvaluatorContext:
@@ -138,6 +139,11 @@ def _make_run_eval_ctx(
     verdict = review_output.verdict() if review_output is not None else "UNKNOWN"
     counts = review_output.summary_counts() if review_output is not None else {}
     findings = review_output.to_review_findings() if review_output is not None else []
+    schema_ok = (
+        review_output is not None
+        if review_schema_valid is None
+        else review_schema_valid
+    )
     return EvaluatorContext(
         name="run-case",
         inputs=eval_mod.RunEvalInput(
@@ -160,6 +166,8 @@ def _make_run_eval_ctx(
                 if skill_loaded is None
                 else skill_loaded
             ),
+            review_schema_valid=schema_ok,
+            review_schema_reason=review_schema_reason,
             references_read=(
                 eval_mod.derive_references_read(meta)
                 if references_read is None
@@ -239,11 +247,23 @@ class EvaluateReviewTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             FindingVerdict(
                 disproof_attempt="Checked.",
-                is_actionable_defect=True,
-                actionable_reason="Valid.",
-                survives_disproof=True,
+                survives_disproof="pass",
                 disproof_reason="Holds.",
+                is_material_defect="pass",
+                materiality_reason="Concrete bug.",
+                severity_calibration="calibrated",
+                severity_reason="Matches rubric.",
                 unexpected_field=True,  # type: ignore[call-arg]
+            )
+        with self.assertRaises(ValidationError):
+            FindingVerdict(
+                disproof_attempt="Checked.",
+                survives_disproof="maybe",  # type: ignore[arg-type]
+                disproof_reason="Invalid enum.",
+                is_material_defect="pass",
+                materiality_reason="Valid.",
+                severity_calibration="calibrated",
+                severity_reason="Matches rubric.",
             )
 
         artifact = ReviewArtifact(
@@ -281,10 +301,16 @@ class EvaluateReviewTests(unittest.TestCase):
                 evidence={"orphan-id": FindingEvidence()},
             )
 
-        metrics = SummaryMetrics(verified_actionable_rate=None, progressive_disclosure_f1=1.0)
-        self.assertIsNone(metrics.verified_actionable_rate)
-        with self.assertRaises(ValidationError):
-            SummaryMetrics(verified_actionable_rate=1.5)
+        verdict_model = FindingVerdict(
+            disproof_attempt="Cross-file state not visible.",
+            survives_disproof="unknown",
+            disproof_reason="Missing caller file.",
+            is_material_defect="unknown",
+            materiality_reason="Cannot confirm impact.",
+            severity_calibration="unknown",
+            severity_reason="Depends on caller.",
+        )
+        self.assertEqual(verdict_model.survives_disproof, "unknown")
 
     def test_normalize_review_artifact_from_json_and_fallback_on_none(self) -> None:
         review = ReviewOutput(
@@ -505,16 +531,18 @@ class EvaluateReviewTests(unittest.TestCase):
             ]
         )
 
-        # 1. Exact stack match -> F1 = 1.0
+        # 1. Exact stack match with valid review JSON -> F1 = 1.0, schema_read absent
         exact = evaluator.evaluate(
             _make_run_eval_ctx(
                 run_meta=meta_loaded,
+                review_output=_make_valid_review_output(),
                 changed_files=["charmcraft.yaml", "src/charm.py"],
                 has_charmcraft_yaml=True,
             )
         )
         self.assertTrue(exact["skill_loaded"].value)
-        self.assertTrue(exact["schema_read"].value)
+        self.assertTrue(exact["review_schema_valid"].value)
+        self.assertNotIn("schema_read", exact)
         self.assertTrue(exact["expected_refs_loaded"].value)
         self.assertTrue(exact["no_irrelevant_refs"].value)
         self.assertEqual(exact["progressive_disclosure_f1"].value, 1.0)
@@ -523,6 +551,7 @@ class EvaluateReviewTests(unittest.TestCase):
         partial = evaluator.evaluate(
             _make_run_eval_ctx(
                 skill_loaded=True,
+                review_schema_valid=True,
                 references_read=[long_schema, "/opt/skills/references/python.md"],
                 changed_files=["charmcraft.yaml", "src/charm.py"],
                 has_charmcraft_yaml=True,
@@ -532,10 +561,12 @@ class EvaluateReviewTests(unittest.TestCase):
         self.assertTrue(partial["no_irrelevant_refs"].value)
         self.assertEqual(partial["progressive_disclosure_f1"].value, 0.6667)
 
-        # 3. Extra irrelevant load (expected python only, read all 4) -> F1 = 0.4
+        # 3. Extra irrelevant load + invalid schema -> review_schema_valid = False, F1 = 0.4
         overloaded = evaluator.evaluate(
             _make_run_eval_ctx(
                 skill_loaded=False,
+                review_schema_valid=False,
+                review_schema_reason="Invalid review.json: missing summary",
                 references_read=[
                     "/opt/skills/references/python.md",
                     "/opt/skills/references/juju-charm.md",
@@ -547,21 +578,24 @@ class EvaluateReviewTests(unittest.TestCase):
             )
         )
         self.assertFalse(overloaded["skill_loaded"].value)
-        self.assertFalse(overloaded["schema_read"].value)
+        self.assertFalse(overloaded["review_schema_valid"].value)
+        self.assertIn("missing summary", overloaded["review_schema_valid"].reason or "")
+        self.assertNotIn("schema_read", overloaded)
         self.assertTrue(overloaded["expected_refs_loaded"].value)
         self.assertFalse(overloaded["no_irrelevant_refs"].value)
         self.assertEqual(overloaded["progressive_disclosure_f1"].value, 0.4)
 
-        # 4. Zero-reference cross-cutting change -> F1 = 1.0
+        # 4. Zero-reference cross-cutting change with valid empty findings -> F1 = 1.0
         zero_ref = evaluator.evaluate(
             _make_run_eval_ctx(
                 skill_loaded=True,
-                references_read=[long_schema],
+                review_output=_make_valid_review_output(findings=[]),
+                references_read=[],
                 changed_files=["docs/architecture.md", "Makefile"],
                 has_charmcraft_yaml=False,
             )
         )
-        self.assertTrue(zero_ref["schema_read"].value)
+        self.assertTrue(zero_ref["review_schema_valid"].value)
         self.assertTrue(zero_ref["expected_refs_loaded"].value)
         self.assertTrue(zero_ref["no_irrelevant_refs"].value)
         self.assertEqual(zero_ref["progressive_disclosure_f1"].value, 1.0)
@@ -593,13 +627,14 @@ class EvaluateReviewTests(unittest.TestCase):
         healthy_res = evaluator.evaluate(ctx)
         self.assertTrue(healthy_res["clean_exit"].value)
         self.assertTrue(healthy_res["no_tool_error_loops"].value)
+        self.assertTrue(healthy_res["no_policy_denials"].value)
         self.assertEqual(ctx.metrics["step_count"], 6)
         self.assertEqual(ctx.metrics["tool_call_count"], 3)
         self.assertEqual(ctx.metrics["tool_error_count"], 1)
         self.assertEqual(ctx.metrics["total_tokens"], 750)
         self.assertEqual(ctx.metrics["tool_duration_ms"], 40)
 
-        # Sandbox policy denial fails no_tool_error_loops.
+        # Single sandbox policy denial fails no_policy_denials only.
         denial_meta = _make_run_meta(
             tool_calls=[
                 {
@@ -611,10 +646,11 @@ class EvaluateReviewTests(unittest.TestCase):
             ]
         )
         denial_res = evaluator.evaluate(_make_run_eval_ctx(run_meta=denial_meta))
-        self.assertFalse(denial_res["no_tool_error_loops"].value)
-        self.assertIn("policy denial", denial_res["no_tool_error_loops"].reason)
+        self.assertFalse(denial_res["no_policy_denials"].value)
+        self.assertTrue(denial_res["no_tool_error_loops"].value)
+        self.assertIn("policy denial", denial_res["no_policy_denials"].reason)
 
-        # 3 consecutive errors fail no_tool_error_loops.
+        # 3 consecutive non-denial errors fail no_tool_error_loops only.
         streak_meta = _make_run_meta(
             tool_calls=[
                 {"tool": "read", "status": "error", "target": "a.py", "error": "ENOENT"},
@@ -624,7 +660,29 @@ class EvaluateReviewTests(unittest.TestCase):
         )
         streak_res = evaluator.evaluate(_make_run_eval_ctx(run_meta=streak_meta))
         self.assertFalse(streak_res["no_tool_error_loops"].value)
+        self.assertTrue(streak_res["no_policy_denials"].value)
         self.assertIn("3 consecutive failing tool calls", streak_res["no_tool_error_loops"].reason)
+
+        # Repeated identical sandbox policy denials trip both checks.
+        both_meta = _make_run_meta(
+            tool_calls=[
+                {
+                    "tool": "read",
+                    "status": "error",
+                    "target": ".env",
+                    "error": "Permission denied by policy",
+                },
+                {
+                    "tool": "read",
+                    "status": "error",
+                    "target": ".env",
+                    "error": "Permission denied by policy",
+                },
+            ]
+        )
+        both_res = evaluator.evaluate(_make_run_eval_ctx(run_meta=both_meta))
+        self.assertFalse(both_res["no_policy_denials"].value)
+        self.assertFalse(both_res["no_tool_error_loops"].value)
 
         # Back-to-back identical failing tool call + non-zero exit_code.
         repeat_meta = _make_run_meta(
@@ -642,6 +700,7 @@ class EvaluateReviewTests(unittest.TestCase):
         )
         self.assertFalse(repeat_res["clean_exit"].value)
         self.assertFalse(repeat_res["no_tool_error_loops"].value)
+        self.assertTrue(repeat_res["no_policy_denials"].value)
         self.assertIn("repeated identical failing tool call", repeat_res["no_tool_error_loops"].reason)
 
     def test_required_api_key_and_judge_model_precedence(self) -> None:
@@ -739,26 +798,32 @@ class EvaluateReviewTests(unittest.TestCase):
             if "Real crash" in prompt_text:
                 payload = {
                     "disproof_attempt": "Checked lines 1-5; no None guard precedes `.split()`.",
-                    "is_actionable_defect": True,
-                    "actionable_reason": "Concrete AttributeError with direct guard fix.",
-                    "survives_disproof": True,
+                    "survives_disproof": "pass",
                     "disproof_reason": "No upstream guard exists in file window.",
+                    "is_material_defect": "pass",
+                    "materiality_reason": "Concrete AttributeError risk.",
+                    "severity_calibration": "calibrated",
+                    "severity_reason": "Runtime crash warrants BLOCKING.",
                 }
             elif "Already guarded" in prompt_text:
                 payload = {
                     "disproof_attempt": "Line 1 explicitly validates `if token is None: return`.",
-                    "is_actionable_defect": True,
-                    "actionable_reason": "Claims null dereference.",
-                    "survives_disproof": False,
+                    "survives_disproof": "fail",
                     "disproof_reason": "Falsified by upstream guard at line 1.",
+                    "is_material_defect": "pass",
+                    "materiality_reason": "Null dereference would be material if real.",
+                    "severity_calibration": "unknown",
+                    "severity_reason": "Claim is already disproved by upstream guard.",
                 }
             else:
                 payload = {
                     "disproof_attempt": "Variable naming works identically at runtime.",
-                    "is_actionable_defect": False,
-                    "actionable_reason": "Purely subjective naming nitpick.",
-                    "survives_disproof": True,
+                    "survives_disproof": "pass",
                     "disproof_reason": "Code indeed uses `val`, though harmless.",
+                    "is_material_defect": "fail",
+                    "materiality_reason": "Purely subjective naming nitpick.",
+                    "severity_calibration": "over_severed",
+                    "severity_reason": "Nitpick does not merit IMPORTANT.",
                 }
 
             return ModelResponse(
@@ -858,30 +923,37 @@ class EvaluateReviewTests(unittest.TestCase):
             by_name = {case.name: case for case in comment_rep.cases}
             ungrounded_case = by_name["blocking-1:src/missing.py:9"]
             self.assertFalse(ungrounded_case.assertions["target_exists"].value)
-            self.assertFalse(ungrounded_case.assertions["is_actionable_defect"].value)
-            self.assertFalse(ungrounded_case.assertions["survives_disproof"].value)
-            self.assertIn(
-                "Short-circuited",
-                ungrounded_case.assertions["survives_disproof"].reason or "",
-            )
+            self.assertEqual(ungrounded_case.labels, {})
+            self.assertEqual(ungrounded_case.scores, {})
+            self.assertNotIn("is_actionable_defect", ungrounded_case.assertions)
+            self.assertNotIn("survives_disproof", ungrounded_case.assertions)
 
             valid_case = by_name["blocking-2:src/app.py:3"]
             self.assertTrue(valid_case.assertions["target_exists"].value)
-            self.assertTrue(valid_case.assertions["is_actionable_defect"].value)
-            self.assertTrue(valid_case.assertions["survives_disproof"].value)
+            self.assertEqual(valid_case.labels["survives_disproof"].value, "pass")
+            self.assertEqual(valid_case.labels["is_material_defect"].value, "pass")
+            self.assertEqual(
+                valid_case.labels["severity_calibration"].value, "calibrated"
+            )
             self.assertIn("no None guard", valid_case.attributes["disproof_attempt"])
 
             disproved_case = by_name["important-1:src/app.py:2"]
             self.assertTrue(disproved_case.assertions["target_exists"].value)
-            self.assertTrue(disproved_case.assertions["is_actionable_defect"].value)
-            self.assertFalse(disproved_case.assertions["survives_disproof"].value)
+            self.assertEqual(disproved_case.labels["survives_disproof"].value, "fail")
+            self.assertEqual(disproved_case.labels["is_material_defect"].value, "pass")
+            self.assertEqual(
+                disproved_case.labels["severity_calibration"].value, "unknown"
+            )
 
             nitpick_case = by_name["suggestion-1:src/app.py:4"]
             self.assertTrue(nitpick_case.assertions["target_exists"].value)
-            self.assertFalse(nitpick_case.assertions["is_actionable_defect"].value)
-            self.assertTrue(nitpick_case.assertions["survives_disproof"].value)
+            self.assertEqual(nitpick_case.labels["survives_disproof"].value, "pass")
+            self.assertEqual(nitpick_case.labels["is_material_defect"].value, "fail")
+            self.assertEqual(
+                nitpick_case.labels["severity_calibration"].value, "over_severed"
+            )
 
-    def test_summary_metrics_and_v2_serialization_for_multi_and_zero_findings(
+    def test_direct_report_serialization_without_summary_metrics(
         self,
     ) -> None:
         def _two_finding_judge(
@@ -892,18 +964,22 @@ class EvaluateReviewTests(unittest.TestCase):
             if "Valid bug" in prompt_text:
                 args = {
                     "disproof_attempt": "No guard found in lines 1-4.",
-                    "is_actionable_defect": True,
-                    "actionable_reason": "Concrete crash.",
-                    "survives_disproof": True,
+                    "survives_disproof": "pass",
                     "disproof_reason": "Holds against file window.",
+                    "is_material_defect": "pass",
+                    "materiality_reason": "Concrete crash.",
+                    "severity_calibration": "calibrated",
+                    "severity_reason": "BLOCKING fits runtime crash.",
                 }
             else:
                 args = {
                     "disproof_attempt": "Line 1 already guards `x`.",
-                    "is_actionable_defect": True,
-                    "actionable_reason": "Claims missing check.",
-                    "survives_disproof": False,
+                    "survives_disproof": "fail",
                     "disproof_reason": "Disproved at line 1.",
+                    "is_material_defect": "pass",
+                    "materiality_reason": "Claims missing check.",
+                    "severity_calibration": "under_severed",
+                    "severity_reason": "Would be higher if unguarded.",
                 }
             return ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args=args)])
 
@@ -983,20 +1059,36 @@ class EvaluateReviewTests(unittest.TestCase):
             payload = report.model_dump(mode="json")
 
             self.assertNotIn("schema_version", payload)
+            self.assertNotIn("summary_metrics", payload)
             self.assertEqual(report.correlation.target_repo, "canonical/demo")
             self.assertEqual(report.correlation.pr_number, 42)
             self.assertEqual(report.correlation.base_sha, "base123")
             self.assertEqual(report.correlation.head_sha, "head456")
-            self.assertEqual(report.summary_metrics.verified_actionable_rate, 0.5)
-            self.assertEqual(report.summary_metrics.false_positive_rate, 0.5)
-            self.assertEqual(report.summary_metrics.nitpick_rate, 0.0)
-            self.assertEqual(report.summary_metrics.progressive_disclosure_f1, 1.0)
-            self.assertNotIn("template_compliant", payload["run_evaluation"])
+            self.assertEqual(
+                report.run_evaluation.scores["progressive_disclosure_f1"].value, 1.0
+            )
+            self.assertNotIn("schema_read", payload["run_evaluation"]["assertions"])
+            self.assertTrue(
+                report.run_evaluation.assertions["review_schema_valid"].value
+            )
             self.assertEqual(len(report.finding_evaluations), 2)
-            self.assertTrue(report.finding_evaluations[0].verified_actionable)
-            self.assertFalse(report.finding_evaluations[1].verified_actionable)
+            self.assertNotIn("verified_actionable", payload["finding_evaluations"][0])
+            self.assertEqual(
+                report.finding_evaluations[0].scores["survives_disproof"].value, "pass"
+            )
+            self.assertEqual(
+                report.finding_evaluations[0].scores["severity_calibration"].value,
+                "calibrated",
+            )
+            self.assertEqual(
+                report.finding_evaluations[1].scores["survives_disproof"].value, "fail"
+            )
+            self.assertEqual(
+                report.finding_evaluations[1].scores["severity_calibration"].value,
+                "under_severed",
+            )
 
-            # 2. Zero-finding clean run -> null finding rates in JSON.
+            # 2. Zero-finding clean run -> empty finding_evaluations, no summary_metrics.
             zero_art = eval_mod.normalize_review_artifact(
                 run_meta=meta,
                 run_context=ctx,
@@ -1016,10 +1108,12 @@ class EvaluateReviewTests(unittest.TestCase):
                 comment_report=z_comment_rep,
                 judge_model_label=eval_mod.DEFAULT_JUDGE_MODEL,
             )
-            self.assertIsNone(zero_report.summary_metrics.verified_actionable_rate)
-            self.assertIsNone(zero_report.summary_metrics.false_positive_rate)
-            self.assertIsNone(zero_report.summary_metrics.nitpick_rate)
-            self.assertEqual(zero_report.summary_metrics.progressive_disclosure_f1, 1.0)
+            zero_payload = zero_report.model_dump(mode="json")
+            self.assertNotIn("summary_metrics", zero_payload)
+            self.assertEqual(
+                zero_report.run_evaluation.scores["progressive_disclosure_f1"].value,
+                1.0,
+            )
             self.assertEqual(zero_report.finding_evaluations, [])
 
     def test_end_to_end_extract_to_evaluate_with_and_without_context(self) -> None:
@@ -1033,10 +1127,12 @@ class EvaluateReviewTests(unittest.TestCase):
                         tool_name=tool_name,
                         args={
                             "disproof_attempt": "Checked src/app.py; access is unguarded.",
-                            "is_actionable_defect": True,
-                            "actionable_reason": "Valid runtime crash.",
-                            "survives_disproof": True,
+                            "survives_disproof": "pass",
                             "disproof_reason": "Survives falsification.",
+                            "is_material_defect": "pass",
+                            "materiality_reason": "Valid runtime crash.",
+                            "severity_calibration": "calibrated",
+                            "severity_reason": "Runtime crash warrants BLOCKING.",
                         },
                     )
                 ]
@@ -1207,22 +1303,32 @@ class EvaluateReviewTests(unittest.TestCase):
             self.assertEqual(rc_eval, 0)
             payload = json.loads(report_out.read_text(encoding="utf-8"))
             self.assertNotIn("schema_version", payload)
+            self.assertNotIn("summary_metrics", payload)
             validated = eval_mod.EvalReport.model_validate(payload)
             self.assertEqual(validated.correlation.case_id, "wood-push-melon/demo#7")
             # Same-family review and judge models are allowed; defaults to DEFAULT_JUDGE_MODEL.
             self.assertEqual(validated.judge_model, eval_mod.DEFAULT_JUDGE_MODEL)
-            self.assertEqual(validated.summary_metrics.verified_actionable_rate, 1.0)
-            self.assertEqual(validated.summary_metrics.progressive_disclosure_f1, 1.0)
-            self.assertNotIn("template_compliant", payload["run_evaluation"])
-            self.assertTrue(validated.run_evaluation.assertions["schema_read"].value)
+            self.assertEqual(
+                validated.run_evaluation.scores["progressive_disclosure_f1"].value,
+                1.0,
+            )
+            self.assertNotIn("schema_read", validated.run_evaluation.assertions)
+            self.assertTrue(
+                validated.run_evaluation.assertions["review_schema_valid"].value
+            )
             self.assertFalse(
+                validated.run_evaluation.assertions["no_policy_denials"].value
+            )
+            self.assertTrue(
                 validated.run_evaluation.assertions["no_tool_error_loops"].value
             )
             status_line = json.loads(stdout_buf.getvalue())
             self.assertNotIn("schema_version", status_line)
+            self.assertNotIn("summary_metrics", status_line)
+            self.assertNotIn("verdict_counts", status_line)
             self.assertEqual(status_line["finding_count"], 1)
 
-            # Invalid review.json still runs RunDataset with 0 findings.
+            # Invalid review.json fails review_schema_valid while still running RunDataset.
             (art_dir / "review.json").write_text("{broken json", encoding="utf-8")
             with (
                 mock.patch.dict(os.environ, env_with_key, clear=True),
@@ -1248,8 +1354,46 @@ class EvaluateReviewTests(unittest.TestCase):
             fb_payload = json.loads(report_out.read_text(encoding="utf-8"))
             self.assertEqual(fb_payload["verdict"], "UNKNOWN")
             self.assertEqual(fb_payload["finding_evaluations"], [])
-            self.assertEqual(fb_payload["summary_metrics"]["progressive_disclosure_f1"], 1.0)
-            self.assertIsNone(fb_payload["summary_metrics"]["verified_actionable_rate"])
+            self.assertFalse(
+                fb_payload["run_evaluation"]["assertions"]["review_schema_valid"][
+                    "value"
+                ]
+            )
+            self.assertEqual(
+                fb_payload["run_evaluation"]["scores"]["progressive_disclosure_f1"][
+                    "value"
+                ],
+                1.0,
+            )
+            self.assertNotIn("summary_metrics", fb_payload)
+
+            # Empty and missing review.json both fail review_schema_valid.
+            for setup_action, expected_prefix in (
+                (lambda p: p.write_text("  \n", encoding="utf-8"), "Empty review.json"),
+                (lambda p: p.unlink(), "Missing review.json"),
+            ):
+                setup_action(art_dir / "review.json")
+                with (
+                    mock.patch.dict(os.environ, env_with_key, clear=True),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    self.assertLogs("evaluate_review", level="WARNING"),
+                ):
+                    rc_bad = eval_mod.main(
+                        [
+                            "--artifact-dir",
+                            str(art_dir),
+                            "--report-out",
+                            str(report_out),
+                        ],
+                        judge_override=FunctionModel(_e2e_judge),
+                    )
+                self.assertEqual(rc_bad, 0)
+                bad_payload = json.loads(report_out.read_text(encoding="utf-8"))
+                schema_assertion = bad_payload["run_evaluation"]["assertions"][
+                    "review_schema_valid"
+                ]
+                self.assertFalse(schema_assertion["value"])
+                self.assertTrue(schema_assertion["reason"].startswith(expected_prefix))
 
     def test_cli_rejects_invalid_run_meta_or_context_schema(self) -> None:
         with (

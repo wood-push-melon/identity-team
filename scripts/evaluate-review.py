@@ -51,7 +51,6 @@ from review_models import (
     RunEvaluation,
     RunMeta,
     ScoreResult,
-    SummaryMetrics,
     ToolCallRecord,
     compute_summary_counts,
     compute_verdict,
@@ -69,14 +68,32 @@ _REFERENCE_MARKERS = ("references/", SCHEMA_SUFFIX)
 MAX_FILE_DIFF_CHARS = 12_000
 FILE_WINDOW_RADIUS = 30
 DEFAULT_COMMENT_CONCURRENCY = 4
+_MAX_SCHEMA_REASON_LEN = 300
 
 _ADVERSARIAL_JUDGE_INSTRUCTIONS = """\
-You are a skeptical staff software engineer auditing a single automated pull-request code review finding.
+# Context
+You are a skeptical staff software engineer auditing a single automated pull-request code review finding. You only see a bounded `±30`-line window of the cited file at HEAD and that single file's unified diff hunk. You do not see other files, callers outside the window, or the rest of the repository.
 
-Follow this strict sequence:
-1. Adversarial Disproof (`disproof_attempt`): Attempt to falsify the finding using ONLY concrete evidence visible in the provided target file window and file diff hunk (for example: an upstream guard or validation check already handles the case, a safe type or default invariant holds, the code is an intentional test fixture, or the reviewer misread the syntax/API). Do NOT invent unseen external safeguards to excuse a defect that is genuinely unguarded in the provided code.
-2. Actionability (`is_actionable_defect`): Set True ONLY if the finding identifies a concrete correctness bug, runtime crash, security exposure, race condition, broken contract, missing error-path test, or tangible maintainability hazard AND supplies a usable fix direction. Set False for purely cosmetic style nitpicks, subjective naming preferences, linter-enforced trivia, praise, or mere diff summaries.
-3. Survival (`survives_disproof`): Set True ONLY if your `disproof_attempt` failed to invalidate the finding against the provided file window and diff hunk. Set False if the code or diff disproves the reviewer's claim.
+# Sequence (Reasoning First)
+1. First write `disproof_attempt`: try to falsify the finding using ONLY concrete evidence visible in the provided file window and diff hunk (for example: an upstream guard, safe type/default invariant, intentional test fixture, or misread syntax/API). Do NOT invent unseen external safeguards to excuse a defect that is genuinely unguarded in the visible code.
+2. Then emit three independent categorical verdicts with concise reasons. Use `"unknown"` whenever judging accurately requires code or context outside the provided window instead of guessing.
+
+# Independent Criteria
+- `survives_disproof` (`"pass"` | `"fail"` | `"unknown"`):
+  - `"pass"`: your `disproof_attempt` could not invalidate the finding against the visible file window and diff hunk.
+  - `"fail"`: visible code or diff contradicts the finding's claim.
+  - `"unknown"`: verifying or falsifying the claim depends on code outside the provided window or another file.
+- `is_material_defect` (`"pass"` | `"fail"` | `"unknown"`):
+  - `"pass"`: describes a concrete correctness bug, runtime crash, security exposure, race condition, broken contract, missing error-path test, or tangible maintainability risk.
+  - `"fail"`: purely cosmetic style nitpick, subjective naming preference, linter-enforced trivia, praise, or mere diff restatement.
+  - `"unknown"`: materiality cannot be determined from the visible context alone.
+  - Ignore whether the proposed remediation/fix snippet is complete or optimal.
+- `severity_calibration` (`"calibrated"` | `"over_severed"` | `"under_severed"` | `"unknown"`):
+  Evaluate the assigned severity against the skill rubric:
+  - `BLOCKING`: correctness bugs, runtime crashes, security vulnerabilities, secret leaks, data loss/state destruction, broken public/relation contracts, or manual edits to vendored `lib/charms/**`.
+  - `IMPORTANT`: missing tests for new behavior or error paths, architectural/maintainability regressions, missing timeouts/observability on external I/O, or stale user-facing docs/schemas.
+  - `SUGGESTION`: idiomatic cleanups, clarity improvements, or minor non-critical optimizations.
+  - Return `"over_severed"` if rated higher than the rubric warrants, `"under_severed"` if rated lower, `"calibrated"` if aligned, or `"unknown"` when visible context is insufficient.
 """
 
 _DIFF_GIT_SPLIT_RE = re.compile(r"(?m)^(?=diff --git )")
@@ -126,6 +143,8 @@ class RunEvalMetadata(BaseModel):
     run_meta: RunMeta
     run_context: RunContext = Field(default_factory=RunContext)
     skill_loaded: bool
+    review_schema_valid: bool = False
+    review_schema_reason: str = ""
     references_read: list[str] = Field(default_factory=list)
     denied_tool_calls: list[str] = Field(default_factory=list)
     verdict: str = "UNKNOWN"
@@ -172,7 +191,13 @@ def main(
 
     # Stage 1: Load and validate trace facts, optional CI provenance, and optional review.json.
     try:
-        run_meta, run_context, review_output = _load_artifacts(args.artifact_dir)
+        (
+            run_meta,
+            run_context,
+            review_output,
+            review_schema_valid,
+            review_schema_reason,
+        ) = _load_artifacts(args.artifact_dir)
     except (FileNotFoundError, OSError, json.JSONDecodeError, ValidationError) as err:
         logger.error("Failed to load review artifacts from %s: %s", args.artifact_dir, err)
         return 1
@@ -197,6 +222,8 @@ def main(
         artifact=artifact,
         judge_model=judge_override if judge_override is not None else judge_model,
         judge_model_label=judge_model,
+        review_schema_valid=review_schema_valid,
+        review_schema_reason=review_schema_reason,
     )
 
     # Stage 4: Aggregate summary quality metrics, serialize typed report, and write outputs.
@@ -220,8 +247,8 @@ def main(
         "case_id": artifact.correlation.case_id,
         "verdict": artifact.verdict,
         "finding_count": len(artifact.findings),
+        "finding_counts": report.finding_counts,
         "judge_model": judge_model,
-        "summary_metrics": report.summary_metrics.model_dump(mode="json"),
         "run_assertion_pass_rate": report.run_evaluation.assertion_pass_rate,
         "evaluator_failures": len(report.evaluator_failures),
     }
@@ -287,7 +314,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # --- Stage 1: Load & Validate Review Artifacts ---
 
 
-def _load_artifacts(artifact_dir: Path) -> tuple[RunMeta, RunContext, ReviewOutput | None]:
+def _truncate_reason(text: str, *, limit: int = _MAX_SCHEMA_REASON_LEN) -> str:
+    """Collapse whitespace and bound diagnostic error strings for reports."""
+    cleaned = " ".join(text.split())
+    return f"{cleaned[:limit]}..." if len(cleaned) > limit else cleaned
+
+
+def _load_artifacts(
+    artifact_dir: Path,
+) -> tuple[RunMeta, RunContext, ReviewOutput | None, bool, str]:
     """Load `run-meta.json`, optional `run-context.json`, and optional `review.json`."""
     meta_path = artifact_dir / "run-meta.json"
     context_path = artifact_dir / "run-context.json"
@@ -303,24 +338,38 @@ def _load_artifacts(artifact_dir: Path) -> tuple[RunMeta, RunContext, ReviewOutp
         else RunContext()
     )
 
-    review_output: ReviewOutput | None = None
     if not review_path.is_file():
         logger.warning("Missing %s; falling back to RunDataset with 0 findings.", review_path)
-    else:
-        raw_review = review_path.read_text(encoding="utf-8")
-        if not raw_review.strip():
-            logger.warning("Empty %s; falling back to RunDataset with 0 findings.", review_path)
-        else:
-            try:
-                review_output = ReviewOutput.model_validate_json(raw_review)
-            except ValidationError as err:
-                logger.warning(
-                    "Invalid %s; falling back to RunDataset with 0 findings: %s",
-                    review_path,
-                    err,
-                )
+        return run_meta, run_context, None, False, f"Missing {review_path.name}."
 
-    return run_meta, run_context, review_output
+    raw_review = review_path.read_text(encoding="utf-8")
+    if not raw_review.strip():
+        logger.warning("Empty %s; falling back to RunDataset with 0 findings.", review_path)
+        return run_meta, run_context, None, False, f"Empty {review_path.name}."
+
+    try:
+        review_output = ReviewOutput.model_validate_json(raw_review)
+    except ValidationError as err:
+        logger.warning(
+            "Invalid %s; falling back to RunDataset with 0 findings: %s",
+            review_path,
+            err,
+        )
+        return (
+            run_meta,
+            run_context,
+            None,
+            False,
+            f"Invalid {review_path.name}: {_truncate_reason(str(err))}",
+        )
+
+    return (
+        run_meta,
+        run_context,
+        review_output,
+        True,
+        f"{review_path.name} validated against ReviewOutput.",
+    )
 
 
 def derive_skill_loaded(run_meta: RunMeta) -> bool:
@@ -602,16 +651,19 @@ def resolve_judge_model(explicit_judge_model: str | None = None) -> str:
 
 @dataclass
 class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
-    """Verify `code-review` skill activation, schema read, and stack reference selection."""
+    """Verify `code-review` skill activation, output schema validity, and stack reference selection."""
 
     def evaluate(
         self,
         ctx: EvaluatorContext[RunEvalInput, str, RunEvalMetadata],
     ) -> EvaluatorOutput:
-        """Emit skill activation, schema read, and progressive-disclosure assertions + F1."""
+        """Emit skill activation, schema validity, and progressive-disclosure assertions + F1."""
         skill_loaded = ctx.metadata.skill_loaded
-        schema_read = any(
-            path.endswith(SCHEMA_SUFFIX) for path in ctx.metadata.references_read
+        schema_valid = ctx.metadata.review_schema_valid
+        schema_reason = ctx.metadata.review_schema_reason or (
+            "review.json validated against ReviewOutput."
+            if schema_valid
+            else "review.json is missing, empty, or invalid."
         )
 
         expected = expected_references_for_files(
@@ -632,13 +684,9 @@ class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
                     else f"Did not call `skill` tool with `{REVIEW_SKILL_NAME}`."
                 ),
             ),
-            "schema_read": EvaluationReason(
-                value=schema_read,
-                reason=(
-                    f"Read `{SCHEMA_SUFFIX}`."
-                    if schema_read
-                    else f"Did not read `{SCHEMA_SUFFIX}`."
-                ),
+            "review_schema_valid": EvaluationReason(
+                value=schema_valid,
+                reason=schema_reason,
             ),
             "expected_refs_loaded": EvaluationReason(
                 value=not missing,
@@ -665,7 +713,7 @@ class SkillAndReferenceEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
 
 @dataclass
 class TraceHealthEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
-    """Verify clean agent exit, absence of tool-error loops or policy denials, and telemetry."""
+    """Verify clean exit, tool-error loops, sandbox policy denials, and telemetry."""
 
     consecutive_error_limit: int = 3
 
@@ -673,14 +721,14 @@ class TraceHealthEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
         self,
         ctx: EvaluatorContext[RunEvalInput, str, RunEvalMetadata],
     ) -> EvaluatorOutput:
-        """Evaluate execution exit state, tool error loops, and populate run metrics."""
+        """Evaluate operational exit/loop checks, policy-denial guardrail, and run metrics."""
         run_meta = ctx.metadata.run_meta
         exit_code = ctx.metadata.run_context.exit_code
         clean_exit = exit_code == 0 and not run_meta.errors
+        denied_calls = ctx.metadata.denied_tool_calls
 
         loop_reasons = detect_tool_error_loops(
             run_meta.tool_calls,
-            ctx.metadata.denied_tool_calls,
             consecutive_error_limit=self.consecutive_error_limit,
         )
         record_run_telemetry(ctx.metrics, run_meta)
@@ -697,9 +745,20 @@ class TraceHealthEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
             "no_tool_error_loops": EvaluationReason(
                 value=not loop_reasons,
                 reason=(
-                    "Zero policy denials or repeated tool-error loops."
+                    "Zero repeated tool-error loops."
                     if not loop_reasons
                     else "; ".join(loop_reasons) + "."
+                ),
+            ),
+            "no_policy_denials": EvaluationReason(
+                value=not denied_calls,
+                reason=(
+                    "Zero sandbox policy denials."
+                    if not denied_calls
+                    else (
+                        f"{len(denied_calls)} sandbox policy denial(s): "
+                        f"{list(denied_calls)}."
+                    )
                 ),
             ),
         }
@@ -707,17 +766,11 @@ class TraceHealthEvaluator(Evaluator[RunEvalInput, str, RunEvalMetadata]):
 
 def detect_tool_error_loops(
     tool_calls: Sequence[ToolCallRecord],
-    denied_tool_calls: Sequence[str],
     *,
     consecutive_error_limit: int = 3,
 ) -> list[str]:
-    """Identify sandbox policy denials, consecutive tool error streaks, or repeated failing calls."""
+    """Identify consecutive tool error streaks or repeated identical failing calls."""
     issues: list[str] = []
-    if denied_tool_calls:
-        issues.append(
-            f"{len(denied_tool_calls)} sandbox policy denial(s): {list(denied_tool_calls)}"
-        )
-
     consecutive_errors = 0
     max_streak = 0
     prev_failed_sig: tuple[str, str] | None = None
@@ -814,22 +867,13 @@ class FindingQualityEvaluator(
         self,
         ctx: EvaluatorContext[FindingEvalInput, ReviewFinding, FindingEvalMetadata],
     ) -> EvaluatorOutput:
-        """Gate on `target_exists`, then execute single-pass structured disproof."""
+        """Gate on `target_exists`, then emit independent categorical judge scores."""
         evidence = ctx.inputs.evidence
         if not evidence.target_exists:
-            short_reason = f"Short-circuited: {evidence.target_reason}"
             return {
                 "target_exists": EvaluationReason(
                     value=False,
                     reason=evidence.target_reason,
-                ),
-                "is_actionable_defect": EvaluationReason(
-                    value=False,
-                    reason=short_reason,
-                ),
-                "survives_disproof": EvaluationReason(
-                    value=False,
-                    reason=short_reason,
                 ),
             }
 
@@ -843,13 +887,17 @@ class FindingQualityEvaluator(
                 value=True,
                 reason=evidence.target_reason,
             ),
-            "is_actionable_defect": EvaluationReason(
-                value=verdict.is_actionable_defect,
-                reason=verdict.actionable_reason,
-            ),
             "survives_disproof": EvaluationReason(
                 value=verdict.survives_disproof,
                 reason=verdict.disproof_reason,
+            ),
+            "is_material_defect": EvaluationReason(
+                value=verdict.is_material_defect,
+                reason=verdict.materiality_reason,
+            ),
+            "severity_calibration": EvaluationReason(
+                value=verdict.severity_calibration,
+                reason=verdict.severity_reason,
             ),
         }
 
@@ -881,6 +929,8 @@ def evaluate_review_artifact(
     artifact: ReviewArtifact,
     judge_model: Any,
     judge_model_label: str,
+    review_schema_valid: bool = True,
+    review_schema_reason: str = "",
     max_concurrency: int = DEFAULT_COMMENT_CONCURRENCY,
 ) -> tuple[
     EvaluationReport[RunEvalInput, str, RunEvalMetadata],
@@ -898,6 +948,8 @@ def evaluate_review_artifact(
         run_meta=run_meta,
         run_context=run_context,
         skill_loaded=derive_skill_loaded(run_meta),
+        review_schema_valid=review_schema_valid,
+        review_schema_reason=review_schema_reason,
         references_read=derive_references_read(run_meta),
         denied_tool_calls=derive_denied_tool_calls(run_meta),
         verdict=artifact.verdict,
@@ -1027,51 +1079,6 @@ def _compute_set_f1(expected: set[str], actual: set[str]) -> float:
     return (2.0 * overlap) / (len(expected) + len(actual))
 
 
-def compute_summary_metrics(
-    *,
-    run_report: EvaluationReport[RunEvalInput, str, RunEvalMetadata],
-    comment_report: (
-        EvaluationReport[FindingEvalInput, ReviewFinding, FindingEvalMetadata] | None
-    ),
-) -> SummaryMetrics:
-    """Compute run-level summary quality metrics across `RunDataset` and `CommentDataset`."""
-    run_case = run_report.cases[0]
-    f1_result = run_case.scores.get("progressive_disclosure_f1")
-    f1_value = float(f1_result.value) if f1_result is not None else None
-
-    if comment_report is None or not comment_report.cases:
-        return SummaryMetrics(
-            verified_actionable_rate=None,
-            false_positive_rate=None,
-            nitpick_rate=None,
-            progressive_disclosure_f1=f1_value,
-        )
-
-    total = len(comment_report.cases)
-    verified_actionable = 0
-    false_positives = 0
-    nitpicks = 0
-
-    for case in comment_report.cases:
-        target_ok = bool(case.assertions["target_exists"].value)
-        actionable_ok = bool(case.assertions["is_actionable_defect"].value)
-        survives_ok = bool(case.assertions["survives_disproof"].value)
-
-        if target_ok and actionable_ok and survives_ok:
-            verified_actionable += 1
-        if not target_ok or not survives_ok:
-            false_positives += 1
-        if target_ok and not actionable_ok:
-            nitpicks += 1
-
-    return SummaryMetrics(
-        verified_actionable_rate=round(verified_actionable / total, 4),
-        false_positive_rate=round(false_positives / total, 4),
-        nitpick_rate=round(nitpicks / total, 4),
-        progressive_disclosure_f1=f1_value,
-    )
-
-
 def _is_assertion_passed(assertions: Mapping[str, AssertionResult], key: str) -> bool:
     """Return whether `key` is present in `assertions` and evaluated to `True`."""
     result = assertions.get(key)
@@ -1128,9 +1135,12 @@ def serialize_evaluation_report(
                 name: AssertionResult(value=bool(res.value), reason=res.reason)
                 for name, res in sorted(case.assertions.items())
             }
-            target_ok = _is_assertion_passed(case_assertions, "target_exists")
-            actionable_ok = _is_assertion_passed(case_assertions, "is_actionable_defect")
-            survives_ok = _is_assertion_passed(case_assertions, "survives_disproof")
+            # Pydantic Evals routes str evaluator verdicts to case.labels (bool -> assertions,
+            # int/float -> scores); serialize them as categorical scores in eval-report.json.
+            case_scores = {
+                name: ScoreResult(value=res.value, reason=res.reason)
+                for name, res in sorted(case.labels.items())
+            }
             case_failures = [
                 EvaluatorFailure(
                     dataset=COMMENT_DATASET_NAME,
@@ -1151,19 +1161,14 @@ def serialize_evaluation_report(
                     line_start=finding.line_start,
                     line_end=finding.line_end,
                     title=finding.title,
-                    verified_actionable=target_ok and actionable_ok and survives_ok,
                     disproof_attempt=case.attributes.get("disproof_attempt"),
                     assertions=case_assertions,
+                    scores=case_scores,
                     finding=finding,
                     evidence=evidence,
                     evaluator_failures=case_failures,
                 )
             )
-
-    summary_metrics = compute_summary_metrics(
-        run_report=run_report,
-        comment_report=comment_report,
-    )
 
     return EvalReport(
         experiment_name=EXPERIMENT_NAME,
@@ -1171,7 +1176,6 @@ def serialize_evaluation_report(
         judge_model=judge_model_label,
         verdict=artifact.verdict,
         finding_counts=extracted_counts,
-        summary_metrics=summary_metrics,
         run_evaluation=RunEvaluation(
             dataset_name=RUN_DATASET_NAME,
             skill_loaded=_is_assertion_passed(run_assertions, "skill_loaded"),

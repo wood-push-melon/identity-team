@@ -34,32 +34,38 @@
 
 **Case:** `{{ eval_report.correlation.case_id }}` · **Verdict:** `{{ eval_report.verdict }}` (🔴 {{ eval_report.finding_counts.get('blocking', 0) }} · 🟠 {{ eval_report.finding_counts.get('important', 0) }} · 🟡 {{ eval_report.finding_counts.get('suggestion', 0) }}) · **Reviewer:** `{{ eval_report.run_evaluation.attributes.get('model', 'unknown') }}` · **Judge:** `{{ eval_report.judge_model }}`
 
-#### Summary Quality Metrics
+#### Operational Checks
 
-| Metric | Value |
-| --- | --- |
-| Verified Actionable Rate | {{ eval_report.summary_metrics.verified_actionable_rate | rate_cell }} |
-| False-Positive / Disproved Rate | {{ eval_report.summary_metrics.false_positive_rate | rate_cell }} |
-| Nitpick / Noise Rate | {{ eval_report.summary_metrics.nitpick_rate | rate_cell }} |
-| Progressive Disclosure F1 | {% if eval_report.summary_metrics.progressive_disclosure_f1 is none %}not applicable{% else %}`{{ "%.4f" | format(eval_report.summary_metrics.progressive_disclosure_f1) }}`{% endif %} |
+{% if operational_checks %}
+| Check | Result | Reason |
+| --- | --- | --- |
+{% for name, item in operational_checks %}
+| `{{ name }}` | {% if item.value %}✅ PASS{% else %}❌ FAIL{% endif %} | {{ item.reason | md_cell }} |
+{% endfor %}
+{% else %}
+_none recorded._
+{% endif %}
 
-#### Run & Trajectory Checks
+#### Guardrail Checks
 
 | Check | Result | Reason |
 | --- | --- | --- |
-{% for name, item in eval_report.run_evaluation.assertions.items() %}
+{% for name, item in guardrail_checks %}
 | `{{ name }}` | {% if item.value %}✅ PASS{% else %}❌ FAIL{% endif %} | {{ item.reason | md_cell }} |
 {% endfor %}
+{% if f1_score is not none %}
+| `progressive_disclosure_f1` | `{{ "%.4f" | format(f1_score.value) }}` | {{ f1_score.reason | md_cell }} |
+{% endif %}
 
-#### Per-Finding Adversarial Audit
+#### Per-Finding Categorical Audit
 
 {% if not finding_rows %}
 _not applicable — 0 findings extracted (per-finding judge skipped at $0 cost)._
 {% else %}
-| Finding | Severity | Citation | Target Exists | Actionable Defect | Survives Disproof | Audit Reason |
-| --- | --- | --- | --- | --- | --- | --- |
+| Finding | Severity | Citation | Target Exists | Survives Disproof | Material Defect | Severity Calibration | Audit Reason |
+| --- | --- | --- | --- | --- | --- | --- | --- |
 {% for row in finding_rows %}
-| `{{ row.finding_id }}` | `{{ row.severity }}` | {{ row.citation_cell }} | {% if row.target_ok %}✅{% else %}❌{% endif %} | {% if row.actionable_ok %}✅{% else %}❌{% endif %} | {% if row.survives_ok %}✅{% else %}❌{% endif %} | {{ row.reason | md_cell }} |
+| `{{ row.finding_id }}` | `{{ row.severity }}` | {{ row.citation_cell }} | {% if row.target_ok %}✅{% else %}❌{% endif %} | `{{ row.survives_disproof }}` | `{{ row.is_material_defect }}` | `{{ row.severity_calibration }}` | {{ row.reason | md_cell }} |
 {% endfor %}
 {% endif %}
 {% if eval_report.evaluator_failures %}

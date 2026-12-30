@@ -28,53 +28,73 @@ For each extracted finding with a valid repository file citation, the system SHA
 - **WHEN** an extracted finding cites `src/charm.py` at line `45` against a checked-out target repository and unified pull-request diff
 - **THEN** the assembled finding context contains a bounded line-numbered window around line `45` of `src/charm.py` and only the matching diff hunk for `src/charm.py`
 
-### Requirement: Evaluate skill activation and progressive-disclosure reference selection
-The system SHALL deterministically evaluate completed trace tool calls to verify `code-review` skill invocation (`skill_loaded`), canonical schema inspection (`schema_read` on `assets/review-schema.json`), and stack reference selection (`expected_refs_loaded`, `no_irrelevant_refs`, and `progressive_disclosure_f1` from `0.0` to `1.0`).
+### Requirement: Evaluate execution health, tool loops, and sandbox policy denials
+The system SHALL deterministically evaluate runtime execution health (`clean_exit`, `no_tool_error_loops`) and record scalar telemetry metrics (`step_count`, `tool_call_count`, `tool_error_count`, `total_tokens`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cost_usd`, `tool_duration_ms`) as **Operational** checks, and SHALL deterministically verify absence of sandbox policy denials (`no_policy_denials`) as a **Guardrail** check.
 
-#### Scenario: Exact stack reference match
-- **WHEN** changed files touch `charmcraft.yaml` and `src/charm.py` in a charm repository and completed trace reads include `assets/review-schema.json`, `references/juju-charm.md`, and `references/python.md` with no other stack references
-- **THEN** `schema_read` is `true`, `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
+#### Scenario: Clean agent execution with zero trace errors, denials, or loops
+- **WHEN** the review run exits with code `0`, zero trace errors, zero sandbox policy denials, and no repeated failing tool loops
+- **THEN** `clean_exit`, `no_tool_error_loops`, and `no_policy_denials` all evaluate to `true` and run telemetry metrics (`step_count`, `tool_call_count`, `tool_error_count`, `cost_usd`, `total_tokens`) are recorded
+
+#### Scenario: Repeated tool error loop detected
+- **WHEN** trace metadata contains consecutive or repeated identical non-denial failing tool invocations
+- **THEN** `no_tool_error_loops` evaluates to `false`, `no_policy_denials` evaluates to `true`, `clean_exit` reflects exit code and trace error state, and run telemetry metrics are still recorded
+
+#### Scenario: Sandbox policy denial detected
+- **WHEN** trace metadata contains a single sandbox policy denial
+- **THEN** `no_policy_denials` evaluates to `false` with diagnostic details, `no_tool_error_loops` evaluates to `true`, and run telemetry metrics are still recorded
+
+#### Scenario: Repeated sandbox policy denials trigger both checks
+- **WHEN** trace metadata contains repeated identical or consecutive sandbox policy denials
+- **THEN** both `no_policy_denials` and `no_tool_error_loops` evaluate to `false` and run telemetry metrics are still recorded
+
+### Requirement: Evaluate skill activation, output schema validity, and reference selection
+The system SHALL evaluate completed trace tool calls and `review.json` validation as **Guardrail** checks verifying `skill_loaded`, `review_schema_valid`, `expected_refs_loaded`, `no_irrelevant_refs`, and `progressive_disclosure_f1` (`0.0–1.0`). The system MUST NOT emit `schema_read`.
+
+#### Scenario: Exact stack reference match with valid review JSON
+- **WHEN** changed files touch `charmcraft.yaml` and `src/charm.py` in a charm repository, completed trace reads include `references/juju-charm.md` and `references/python.md` with no other stack references, and `review.json` validates against the canonical review schema (including `"findings": []`)
+- **THEN** `skill_loaded` is `true`, `review_schema_valid` is `true`, `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, `progressive_disclosure_f1` is `1.0`, and `schema_read` is absent
+
+#### Scenario: Missing, empty, or schema-invalid review JSON fails guardrail
+- **WHEN** `review.json` is missing, empty, malformed JSON, or violates the canonical review schema
+- **THEN** `review_schema_valid` evaluates to `false` with a diagnostic reason while `RunDataset` still completes and records trace telemetry
 
 #### Scenario: Missing or extra stack references
 - **WHEN** expected references are `references/juju-charm.md` and `references/python.md` but completed trace reads include only `references/python.md`
 - **THEN** `expected_refs_loaded` is `false`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `0.6667`
 
 #### Scenario: Cross-cutting change requiring zero stack references
-- **WHEN** changed files match no stack-specific reference rules and the agent reads `assets/review-schema.json` with zero stack reference files
-- **THEN** `schema_read` is `true`, `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
+- **WHEN** changed files match no stack-specific reference rules and the agent reads zero stack reference files while emitting valid `review.json`
+- **THEN** `review_schema_valid` is `true`, `expected_refs_loaded` is `true`, `no_irrelevant_refs` is `true`, and `progressive_disclosure_f1` is `1.0`
 
-### Requirement: Evaluate trace execution health and telemetry
-The system SHALL deterministically verify trace execution health (`clean_exit` and `no_tool_error_loops`) over completed run metadata while recording token, step, tool-call, and cost metrics.
+### Requirement: Gate per-finding evaluation on target existence without synthetic scores
+Before invoking an LLM judge, the system SHALL verify the `target_exists` **Guardrail**: repo-relative path without traversal, file exists at `HEAD`, and line bounds within `[1, file_line_count]`. On failure, it MUST short-circuit at zero LLM calls and omit all LLM scores.
 
-#### Scenario: Clean agent execution with zero trace errors or loops
-- **WHEN** the review run exits with code `0`, zero trace errors, zero sandbox policy denials, and no repeated failing tool loops
-- **THEN** `clean_exit` and `no_tool_error_loops` both evaluate to `true` and run telemetry metrics (`step_count`, `tool_call_count`, `cost_usd`, `total_tokens`) are recorded
-
-#### Scenario: Repeated tool error loop or policy denial detected
-- **WHEN** trace metadata contains consecutive repeated failing tool invocations or sandbox policy denials
-- **THEN** `no_tool_error_loops` evaluates to `false` while run telemetry metrics (`step_count`, `tool_call_count`, `cost_usd`, `total_tokens`) are still recorded
-
-### Requirement: Gate per-finding evaluation on deterministic target existence
-Before invoking any large language model (LLM) judge for an extracted finding, the system SHALL deterministically verify `target_exists`: the cited file path MUST resolve safely within the repository root without path traversal, the file MUST exist at `HEAD`, and cited line bounds MUST fall within `[1, file_line_count]`. When `target_exists` is `false`, the system MUST short-circuit and fail the finding immediately with zero LLM calls.
-
-#### Scenario: Hallucinated path or out-of-bounds line short-circuits judge
+#### Scenario: Hallucinated path or out-of-bounds line short-circuits judge without fake scores
 - **WHEN** a finding cites a nonexistent repository file, a `../` traversal path outside the repository root, or a line number exceeding the file's total lines
-- **THEN** `target_exists`, `is_actionable_defect`, and `survives_disproof` all evaluate to `false` with diagnostic reasons and zero LLM judge calls are made for that finding
+- **THEN** `target_exists` evaluates to `false` with a diagnostic reason, `survives_disproof`, `is_material_defect`, and `severity_calibration` are omitted from the finding's `scores`, and zero LLM judge calls are made for that finding
 
-### Requirement: Judge grounded findings via adversarial disproof
-For every finding that passes `target_exists`, the system SHALL execute a single structured large language model (LLM) judge call using the configured judge model. The judge MUST attempt to falsify the finding against the bounded file window and diff hunk before producing boolean verdicts and reasons for `is_actionable_defect` and `survives_disproof`. On `0`-finding reviews, per-finding judging MUST be skipped.
+### Requirement: Judge grounded findings with independent categorical verdicts
+For findings passing `target_exists`, the system SHALL run one structured LLM judge call against the `±30`-line file window and single-file diff hunk, recording `disproof_attempt` first and returning categorical **Goal** `scores`: `survives_disproof` (`pass`/`fail`/`unknown`), `is_material_defect` (`pass`/`fail`/`unknown`, decoupled from fix quality), and `severity_calibration` (`calibrated`/`over_severed`/`under_severed`/`unknown`). On `0` findings, judging MUST be skipped.
 
-#### Scenario: Concrete defect survives adversarial disproof
-- **WHEN** a finding identifies an unguarded runtime failure supported by the target file window and diff hunk and the judge's falsification attempt cannot disprove it
-- **THEN** `is_actionable_defect` and `survives_disproof` both evaluate to `true` with recorded explanations
+#### Scenario: Concrete, properly severed defect survives adversarial disproof
+- **WHEN** a `BLOCKING` finding identifies an unguarded runtime failure supported by the target file window and diff hunk and the judge's falsification attempt cannot disprove it
+- **THEN** `survives_disproof` is `pass`, `is_material_defect` is `pass`, and `severity_calibration` is `calibrated`, each with recorded explanations alongside `disproof_attempt`
 
 #### Scenario: Claim falsified by surrounding repository context
 - **WHEN** a finding claims an input is unchecked at line `50` but line `38` of the target file window already validates and guards that exact input
-- **THEN** `survives_disproof` evaluates to `false` with a reason citing the upstream guard
+- **THEN** `survives_disproof` is `fail` with a reason citing the upstream guard
 
-#### Scenario: Cosmetic nitpick rejected as non-actionable
+#### Scenario: Cosmetic nitpick rejected independently of fix quality
 - **WHEN** a finding proposes a subjective stylistic preference without a concrete defect, security exposure, or maintainability risk
-- **THEN** `is_actionable_defect` evaluates to `false`
+- **THEN** `is_material_defect` is `fail` regardless of whether a plausible fix snippet is present
+
+#### Scenario: Over-severed or under-severed finding is flagged
+- **WHEN** a minor optional cleanup is labeled `BLOCKING` or a concrete security exposure is labeled `SUGGESTION`
+- **THEN** `severity_calibration` evaluates to `over_severed` (for the minor cleanup) or `under_severed` (for the security exposure) with a recorded explanation
+
+#### Scenario: Insufficient bounded context returns unknown instead of guessing
+- **WHEN** a finding depends on cross-file state or code outside the `±30`-line single-file window and single-file diff hunk so the judge cannot verify or falsify the claim
+- **THEN** the affected verdict (`survives_disproof`, `is_material_defect`, and/or `severity_calibration`) evaluates to `unknown` with an explanation naming the missing context
 
 #### Scenario: Zero-finding clean review incurs zero judge calls
 - **WHEN** a review run yields `0` extracted findings
@@ -95,16 +115,16 @@ The evaluation runner SHALL require the `OPENROUTER_API_KEY` environment variabl
 - **WHEN** `--judge-model` is omitted and `EVAL_JUDGE_MODEL` is set, or both are omitted or blank
 - **THEN** the runner selects `EVAL_JUDGE_MODEL` when non-blank and otherwise selects `DEFAULT_JUDGE_MODEL`
 
-### Requirement: Emit structured evaluation reports and non-blocking workflow results
-The evaluation system SHALL compute run-level summary quality metrics (`null` finding rates when finding count is `0`) and emit a schema-validated JSON report with correlation metadata, omitting `schema_version` and Markdown scorecard generation. In continuous integration (CI), evaluation MUST run after trace extraction without blocking review comment publication.
+### Requirement: Emit direct structured evaluation reports without SummaryMetrics
+The system SHALL emit a schema-validated `eval-report.json` with correlation metadata, run-level checks/scores/telemetry, and per-finding `target_exists` plus categorical `scores`. It MUST omit `summary_metrics`, percentage rate fields, `schema_version`, and Markdown scorecard generation, and MUST run non-blocking in CI.
 
-#### Scenario: Multi-finding run produces summary quality metrics and correlation metadata
-- **WHEN** evaluation completes on a review with `2` findings where `1` passes all checks and `1` fails `survives_disproof`
-- **THEN** the JSON report records `verified_actionable_rate = 0.5`, `false_positive_rate = 0.5`, per-finding verdicts keyed by `finding_id` alongside `{target_repo, pr_number, base_sha, head_sha}`, omits `schema_version`, and omits any Markdown summary output option
+#### Scenario: Multi-finding run emits direct verdicts without SummaryMetrics
+- **WHEN** evaluation completes on a review with `2` findings where `1` passes `target_exists` and receives `survives_disproof = pass`, `is_material_defect = pass`, `severity_calibration = calibrated` and `1` fails `target_exists`
+- **THEN** the JSON report omits `summary_metrics`, records the first finding's three categorical `scores` and `disproof_attempt`, records the second finding with `target_exists = false` and empty `scores`, preserves `{target_repo, pr_number, base_sha, head_sha}`, omits `schema_version`, and prints status JSON without `summary_metrics`
 
-#### Scenario: Zero-finding run serializes null finding metric rates
+#### Scenario: Zero-finding run emits empty finding evaluations and preserves run checks
 - **WHEN** evaluation completes on a review with `0` findings
-- **THEN** `verified_actionable_rate`, `false_positive_rate`, and `nitpick_rate` are `null` in JSON while run-level assertions and `progressive_disclosure_f1` are still reported
+- **THEN** `finding_evaluations` is `[]`, `summary_metrics` is absent, and run-level assertions (including `review_schema_valid`), `progressive_disclosure_f1`, and operational telemetry are still reported
 
 #### Scenario: Workflow evaluation failure does not block review comment publication
 - **WHEN** the post-trace evaluation step exits non-zero in the GitHub Actions workflow

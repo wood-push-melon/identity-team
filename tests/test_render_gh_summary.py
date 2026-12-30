@@ -38,7 +38,6 @@ from review_models import (  # noqa: E402
     RunEvaluation,
     RunMeta,
     ScoreResult,
-    SummaryMetrics,
     TokenUsage,
     ToolCallRecord,
 )
@@ -106,6 +105,16 @@ def _make_eval_report(
             why="Crashes at runtime.",
             fix="Guard against None.",
         )
+        missing_finding = ReviewFinding(
+            finding_id="important-1:src/ghost.py:9",
+            severity=FindingSeverity.IMPORTANT,
+            file_path="src/ghost.py",
+            line_start=9,
+            title="Hallucinated file",
+            what="Nonexistent file.",
+            why="None.",
+            fix="None.",
+        )
         finding_evals = [
             FindingEvaluation(
                 finding_id=finding.finding_id,
@@ -115,36 +124,53 @@ def _make_eval_report(
                 line_start=finding.line_start,
                 line_end=finding.line_end,
                 title=finding.title,
-                verified_actionable=True,
                 disproof_attempt="Checked lines 1-14; no guard.",
                 assertions={
                     "target_exists": AssertionResult(value=True, reason="ok"),
-                    "is_actionable_defect": AssertionResult(
-                        value=True, reason=finding_reason
+                },
+                scores={
+                    "survives_disproof": ScoreResult(
+                        value="pass", reason=finding_reason
                     ),
-                    "survives_disproof": AssertionResult(value=True, reason="survives"),
+                    "is_material_defect": ScoreResult(
+                        value="pass", reason="concrete runtime crash"
+                    ),
+                    "severity_calibration": ScoreResult(
+                        value="calibrated", reason="BLOCKING matches crash"
+                    ),
                 },
                 finding=finding,
                 evidence=FindingEvidence(target_exists=True, target_reason="ok"),
                 evaluator_failures=[],
-            )
+            ),
+            FindingEvaluation(
+                finding_id=missing_finding.finding_id,
+                severity=missing_finding.severity,
+                citation=missing_finding.citation,
+                file_path=missing_finding.file_path,
+                line_start=missing_finding.line_start,
+                line_end=missing_finding.line_end,
+                title=missing_finding.title,
+                disproof_attempt=None,
+                assertions={
+                    "target_exists": AssertionResult(
+                        value=False, reason="file missing at HEAD"
+                    ),
+                },
+                scores={},
+                finding=missing_finding,
+                evidence=FindingEvidence(
+                    target_exists=False, target_reason="file missing at HEAD"
+                ),
+                evaluator_failures=[],
+            ),
         ]
-        summary_metrics = SummaryMetrics(
-            verified_actionable_rate=1.0,
-            false_positive_rate=0.0,
-            nitpick_rate=0.0,
-            progressive_disclosure_f1=0.6667,
-        )
-        counts = {"blocking": 1, "important": 0, "suggestion": 0}
+        f1_value = 0.6667
+        counts = {"blocking": 1, "important": 1, "suggestion": 0}
         verdict = "REQUEST_CHANGES"
     else:
         finding_evals = []
-        summary_metrics = SummaryMetrics(
-            verified_actionable_rate=None,
-            false_positive_rate=None,
-            nitpick_rate=None,
-            progressive_disclosure_f1=1.0,
-        )
+        f1_value = 1.0
         counts = {"blocking": 0, "important": 0, "suggestion": 0}
         verdict = "APPROVE"
 
@@ -161,14 +187,23 @@ def _make_eval_report(
         judge_model="openrouter:anthropic/claude-sonnet-4.6",
         verdict=verdict,
         finding_counts=counts,
-        summary_metrics=summary_metrics,
         run_evaluation=RunEvaluation(
             dataset_name="code-review-run-eval",
             skill_loaded=True,
-            references_read=["assets/review-schema.json"],
+            references_read=["references/python.md"],
             assertion_pass_rate=1.0,
-            assertions={"skill_loaded": AssertionResult(value=True, reason=assertion_reason)},
-            scores={"progressive_disclosure_f1": ScoreResult(value=summary_metrics.progressive_disclosure_f1)},
+            assertions={
+                "clean_exit": AssertionResult(value=True, reason="exit 0"),
+                "no_tool_error_loops": AssertionResult(value=True, reason="no loops"),
+                "no_policy_denials": AssertionResult(value=True, reason="no denials"),
+                "skill_loaded": AssertionResult(value=True, reason=assertion_reason),
+                "review_schema_valid": AssertionResult(value=True, reason="valid"),
+            },
+            scores={
+                "progressive_disclosure_f1": ScoreResult(
+                    value=f1_value, reason="expected=['references/python.md']"
+                )
+            },
             metrics={"step_count": 5},
             attributes={"model": "openrouter/deepseek/deepseek-v4-flash"},
             evaluator_failures=[],
@@ -237,9 +272,19 @@ class RenderGhSummaryTests(unittest.TestCase):
             self.assertIn("`bash`×1, `read`×2", md)
             self.assertIn("tool failed \\| timeout retry", md)
             self.assertIn("### Code Review Evaluation Scorecard", md)
-            self.assertIn("`100.0%` (`1.0000`)", md)
+            self.assertNotIn("Summary Quality Metrics", md)
+            self.assertIn("#### Operational Checks", md)
+            self.assertIn("#### Guardrail Checks", md)
+            self.assertIn("`clean_exit`", md)
+            self.assertIn("`no_tool_error_loops`", md)
+            self.assertIn("`no_policy_denials`", md)
+            self.assertIn("`review_schema_valid`", md)
+            self.assertIn("`progressive_disclosure_f1` | `0.6667`", md)
             self.assertIn("pipe \\| and newline", md)
+            self.assertNotIn("| Check | Counts |", md)
             self.assertIn("`blocking-1:src/app.py:12`", md)
+            self.assertIn("`important-1:src/ghost.py:9`", md)
+            self.assertIn("`not evaluated`", md)
             self.assertIn("bad \\| call line two", md)
             self.assertIn("#### Evaluator Failures", md)
             self.assertIn("err \\| detail next", md)
@@ -277,7 +322,7 @@ class RenderGhSummaryTests(unittest.TestCase):
             self.assertNotIn("Code Review Evaluation Scorecard", md)
             self.assertNotIn("not available", md)
 
-    def test_zero_finding_eval_report_renders_not_applicable_rates(self) -> None:
+    def test_zero_finding_eval_report_omits_rates_and_skips_finding_table(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             eval_path = tmp_path / "eval-report.json"
@@ -295,9 +340,11 @@ class RenderGhSummaryTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             md = out_path.read_text(encoding="utf-8")
-            self.assertIn("| Verified Actionable Rate | not applicable |", md)
-            self.assertIn("| False-Positive / Disproved Rate | not applicable |", md)
-            self.assertIn("| Nitpick / Noise Rate | not applicable |", md)
+            self.assertNotIn("Summary Quality Metrics", md)
+            self.assertNotIn("Verified Actionable Rate", md)
+            self.assertIn("#### Operational Checks", md)
+            self.assertIn("#### Guardrail Checks", md)
+            self.assertIn("`progressive_disclosure_f1` | `1.0000`", md)
             self.assertIn("0 findings extracted", md)
 
     def test_all_missing_inputs_writes_empty_file_and_exits_zero(self) -> None:

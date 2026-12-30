@@ -13,11 +13,16 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _CONSECUTIVE_BACKTICKS_RE = re.compile(r"`+")
+
+TernaryVerdict = Literal["pass", "fail", "unknown"]
+SeverityCalibrationVerdict = Literal[
+    "calibrated", "over_severed", "under_severed", "unknown"
+]
 
 
 # --- Shared Helpers ---
@@ -457,67 +462,49 @@ class FindingEvidence(BaseModel):
 
 
 class FindingVerdict(BaseModel):
-    """Structured adversarial disproof verdict returned by the LLM judge."""
+    """Structured single-pass categorical verdict returned by the LLM judge."""
 
     model_config = ConfigDict(extra="forbid")
 
     disproof_attempt: str = Field(
         description=(
-            "Concrete attempt to falsify the finding using the provided file window "
+            "Concrete attempt to falsify the finding using ONLY the provided file window "
             "and diff hunk (for example, identifying an existing guard, type invariant, "
             "test fixture, or misread syntax). State explicitly when the provided code "
-            "does not falsify the claim."
+            "does not falsify the claim or when necessary context is outside the window."
         )
     )
-    is_actionable_defect: bool = Field(
+    survives_disproof: TernaryVerdict = Field(
         description=(
-            "True only when the finding identifies a concrete defect, security exposure, "
-            "race condition, broken contract, or maintainability/test hazard with a "
-            "usable fix direction; False for cosmetic style nitpicks or diff restatements."
-        )
-    )
-    actionable_reason: str = Field(
-        description="Concise explanation justifying is_actionable_defect."
-    )
-    survives_disproof: bool = Field(
-        description=(
-            "True only when disproof_attempt fails to invalidate the finding against "
-            "the provided file window and diff hunk; False when falsified by the code."
+            "'pass' when disproof_attempt fails to invalidate the finding against the "
+            "provided context; 'fail' when contradicted by the code or diff; 'unknown' "
+            "when verifying or falsifying requires code outside the provided window."
         )
     )
     disproof_reason: str = Field(
         description="Concise explanation justifying survives_disproof."
     )
-
-
-class SummaryMetrics(BaseModel):
-    """Run-level summary quality metrics aggregated across findings and trace checks."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    verified_actionable_rate: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="Fraction of findings passing target, actionability, and disproof checks; null when 0 findings.",
+    is_material_defect: TernaryVerdict = Field(
+        description=(
+            "'pass' when the finding describes a concrete defect, security exposure, "
+            "race condition, broken contract, missing error-path test, or tangible "
+            "maintainability risk; 'fail' for cosmetic style nitpicks, linter trivia, "
+            "praise, or diff restatements; 'unknown' when context is insufficient. "
+            "Ignore remediation fix quality."
+        )
     )
-    false_positive_rate: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="Fraction of findings failing target existence or adversarial disproof; null when 0 findings.",
+    materiality_reason: str = Field(
+        description="Concise explanation justifying is_material_defect."
     )
-    nitpick_rate: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="Fraction of grounded findings rejected as non-actionable nitpicks; null when 0 findings.",
+    severity_calibration: SeverityCalibrationVerdict = Field(
+        description=(
+            "Compare the assigned severity against the BLOCKING/IMPORTANT/SUGGESTION "
+            "rubric: 'calibrated' if appropriate, 'over_severed' if rated too high, "
+            "'under_severed' if rated too low, or 'unknown' when context is insufficient."
+        )
     )
-    progressive_disclosure_f1: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="Harmonic-mean F1 score comparing loaded vs expected stack reference files.",
+    severity_reason: str = Field(
+        description="Concise explanation justifying severity_calibration."
     )
 
 
@@ -683,16 +670,20 @@ class FindingEvaluation(BaseModel):
         description="1-indexed ending line number cited by the finding.",
     )
     title: str = Field(description="Short title of the evaluated finding.")
-    verified_actionable: bool = Field(
-        description="True when target existence, actionability, and disproof checks all passed.",
-    )
     disproof_attempt: str | None = Field(
         default=None,
         description="Adversarial falsification attempt recorded by the judge, when invoked.",
     )
     assertions: dict[str, AssertionResult] = Field(
         default_factory=dict,
-        description="Per-finding assertions keyed by check name.",
+        description="Deterministic per-finding guardrail assertions keyed by check name.",
+    )
+    scores: dict[str, ScoreResult] = Field(
+        default_factory=dict,
+        description=(
+            "Categorical LLM judge verdicts keyed by check name; empty when short-circuited "
+            "on target_exists=False."
+        ),
     )
     finding: ReviewFinding = Field(
         description="Normalized finding record evaluated by `CommentDataset`.",
@@ -726,9 +717,6 @@ class EvalReport(BaseModel):
     finding_counts: dict[str, int] = Field(
         default_factory=dict,
         description="Extracted finding totals keyed by lowercase severity name (`blocking`, `important`, `suggestion`).",
-    )
-    summary_metrics: SummaryMetrics = Field(
-        description="Run-level aggregated quality metrics.",
     )
     run_evaluation: RunEvaluation = Field(
         description="Deterministic run-level evaluation assertions, scores, and telemetry.",

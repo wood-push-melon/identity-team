@@ -27,7 +27,7 @@ mixed-language projects).
   `RunMeta`, `RunContext`), canonical structured review output (`FindingFix`,
   `ReviewFindingItem`, `ReviewOutput`), normalized evaluation models
   (`EvalCorrelation`, `ReviewFinding`, `FindingEvidence`, `FindingVerdict`,
-  `SummaryMetrics`, `ReviewArtifact`), and typed evaluation report contract
+  `ReviewArtifact`), and typed evaluation report contract
   models (`AssertionResult`, `ScoreResult`, `EvaluatorFailure`,
   `RunEvaluation`, `FindingEvaluation`, `EvalReport`).
 - `scripts/extract-review-trace.py` — PEP 723 (`uv run`, `pydantic>=2`) trace
@@ -194,11 +194,12 @@ Every centralized CI run uploads a 90-day artifact named
   by `scripts/render-review-comment.py` from `review.json` (starting with
   `<!-- OPENCODE_CODE_REVIEW -->` on line 1).
 - `eval-report.json` — Schema-validated (`EvalReport`) Pydantic Evals report
-  containing pull-request/commit/session `correlation` metadata, run-level
-  `summary_metrics` (`verified_actionable_rate`, `false_positive_rate`,
-  `nitpick_rate` as `null` on `0`-finding clean reviews, plus
-  `progressive_disclosure_f1`), deterministic `run_evaluation` assertions and
-  telemetry, and per-finding `finding_evaluations` with bounded evidence and
+  containing pull-request/commit/session `correlation` metadata, deterministic
+  `run_evaluation` Operational and Guardrail assertions, scores
+  (`progressive_disclosure_f1`), and telemetry, and per-finding
+  `finding_evaluations` with `target_exists` assertions, categorical judge
+  `scores` (`survives_disproof`, `is_material_defect`, `severity_calibration`;
+  empty when short-circuited on `target_exists = false`), bounded evidence, and
   adversarial `disproof_attempt` records.
 - `gh-summary.md` — Unified GitHub Actions job summary Markdown rendered from
   available `run-context.json`, `run-meta.json`, and `eval-report.json`
@@ -212,19 +213,30 @@ Every centralized CI run uploads a 90-day artifact named
 (`continue-on-error: true`) immediately after trace extraction:
 
 1. **`RunDataset` (`1 Case` per run, 100% deterministic, `$0` LLM cost)**:
-   Evaluates `skill_loaded`, `schema_read` (`assets/review-schema.json`), stack
-   reference selection (`expected_refs_loaded`, `no_irrelevant_refs`, and
-   `progressive_disclosure_f1`), and trace health (`clean_exit`,
-   `no_tool_error_loops`, plus step/token/cost telemetry). Falls back to `0`
-   findings (`verdict = "UNKNOWN"`) if `review.json` is missing, empty, or
-   invalid so trace telemetry is still captured.
+   - **Operational**: `clean_exit`, `no_tool_error_loops` (consecutive or
+     repeated failing calls), and scalar telemetry (`step_count`,
+     `tool_call_count`, `tool_error_count`, tokens, `cost_usd`,
+     `tool_duration_ms`).
+   - **Guardrail**: `no_policy_denials` (sandbox policy denials),
+     `skill_loaded`, `review_schema_valid` (passing on valid `review.json`
+     including `"findings": []`; failing when missing, empty, malformed, or
+     schema-invalid), `expected_refs_loaded`, `no_irrelevant_refs`, and
+     `progressive_disclosure_f1`.
+   Falls back to `0` findings (`verdict = "UNKNOWN"`, `review_schema_valid = false`)
+   when `review.json` is missing, empty, or invalid so trace telemetry is still
+   captured.
 2. **`CommentDataset` (`N Cases`, 1 per structured finding from `review.json`; skipped when `N = 0`)**:
-   Verifies `target_exists` (`--repo-dir` file existence, path-traversal safety,
-   and line bounds) first—short-circuiting immediately at `$0` LLM cost on
-   failure—then runs a single structured judge call (`pydantic-ai` via
-   OpenRouter) that performs an explicit `disproof_attempt` against a
-   `±30`-line file window and per-file diff hunk before scoring
-   `is_actionable_defect` and `survives_disproof`.
+   Verifies the `target_exists` Guardrail (`--repo-dir` file existence,
+   path-traversal safety, and line bounds) first—short-circuiting immediately
+   at `$0` LLM cost and omitting the LLM scores on failure—then runs a single
+   structured judge call (`pydantic-ai` via OpenRouter) that performs an
+   explicit reasoning-first `disproof_attempt` against a `±30`-line file window
+   and per-file diff hunk before recording three independent categorical Goal
+   scores (`survives_disproof`: `pass`/`fail`/`unknown`, `is_material_defect`:
+   `pass`/`fail`/`unknown`, and `severity_calibration`:
+   `calibrated`/`over_severed`/`under_severed`/`unknown`).
+
+See `docs/eval-todos.md` for deferred evaluator improvements.
 
 ### Replaying & Grading Artifacts Locally
 
